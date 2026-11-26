@@ -1,16 +1,10 @@
 {
   description = "Majjit: A TUI to manipulate the Jujutsu DAG";
 
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    fenix = {
-      url = "github:nix-community/fenix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-  };
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   outputs =
-    { self, nixpkgs, fenix }:
+    { self, nixpkgs }:
     let
       systems = [
         "aarch64-darwin"
@@ -21,23 +15,9 @@
 
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
-      rustToolchain =
-        system:
-        fenix.packages.${system}.toolchainOf {
-          channel = "1.95.0";
-          sha256 = "sha256-gh/xTkxKHL4eiRXzWv8KP7vfjSk61Iq48x47BEDFgfk=";
-        };
-
       mkMajjit =
         pkgs:
-        let
-          toolchain = rustToolchain pkgs.stdenv.hostPlatform.system;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain.cargo;
-            rustc = toolchain.rustc;
-          };
-        in
-        rustPlatform.buildRustPackage {
+        pkgs.rustPlatform.buildRustPackage {
           pname = "majjit";
           version = "0.1.0";
           src = self;
@@ -58,25 +38,6 @@
         {
           default = mkMajjit pkgs;
           majjit = mkMajjit pkgs;
-        }
-      );
-
-      devShells = forAllSystems (
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          toolchain = rustToolchain system;
-        in
-        {
-          default = pkgs.mkShell {
-            packages = [
-              toolchain.toolchain
-              pkgs.git
-              pkgs.just
-              pkgs.jujutsu
-              pkgs.watchman
-            ];
-          };
         }
       );
 
