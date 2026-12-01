@@ -1,8 +1,8 @@
 use crate::{
     model::{Model, State},
+    op_heads::OperationMonitor,
     shell_out::WorkingCopyMode,
     terminal::Terminal,
-    watchman::WatchmanMonitor,
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
@@ -383,11 +383,11 @@ pub enum ViewMode {
 pub fn update(
     terminal: &mut Terminal,
     model: &mut Model,
-    watchman: Option<&WatchmanMonitor>,
+    operations: &OperationMonitor,
 ) -> Result<()> {
     model.process_jj_command_queue(terminal)?;
 
-    if let Some(msg) = poll_watchman_event(model, watchman)? {
+    if let Some(msg) = poll_operation_event(model, operations)? {
         handle_msg(terminal, model, msg)?;
     }
     if let Some(msg) = poll_terminal_event(model)? {
@@ -397,14 +397,8 @@ pub fn update(
     Ok(())
 }
 
-fn poll_watchman_event(
-    model: &Model,
-    watchman: Option<&WatchmanMonitor>,
-) -> Result<Option<Message>> {
-    if let Some(watchman) = watchman
-        && !model.has_queued_jj_commands()
-        && watchman.take_change()?
-    {
+fn poll_operation_event(model: &Model, operations: &OperationMonitor) -> Result<Option<Message>> {
+    if !model.has_queued_jj_commands() && operations.take_change()? {
         return Ok(Some(Message::RefreshIfRepositoryChanged));
     }
 

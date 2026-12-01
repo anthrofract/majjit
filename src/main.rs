@@ -1,11 +1,11 @@
 mod command_tree;
 mod log_tree;
 mod model;
+mod op_heads;
 mod shell_out;
 mod terminal;
 mod update;
 mod view;
-mod watchman;
 
 use crate::model::{Model, State};
 use crate::update::update;
@@ -14,9 +14,9 @@ use crate::view::view;
 use anyhow::Result;
 use clap::Parser;
 use model::DEFAULT_REVSET;
+use op_heads::OperationMonitor;
 use shell_out::JjCommand;
 use terminal::Terminal;
-use watchman::WatchmanMonitor;
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Majjit: A TUI to manipulate the Jujutsu DAG")]
@@ -44,18 +44,18 @@ fn run() -> Result<()> {
     let repository = JjCommand::jj_ensure_valid_repo(&args.repository)?;
     let mut terminal = Terminal::new()?;
     let model = Model::new(repository.clone(), args.revisions, terminal.detect_theme()?)?;
-    let watchman = WatchmanMonitor::start(repository)?;
-    tui_loop(model, &mut terminal, watchman)
+    let operations = OperationMonitor::start(&repository)?;
+    tui_loop(model, &mut terminal, &operations)
 }
 
 fn tui_loop(
     mut model: Model,
     terminal: &mut Terminal,
-    watchman: Option<WatchmanMonitor>,
+    operations: &OperationMonitor,
 ) -> Result<()> {
     while model.state != State::Quit {
         terminal.draw(|f| view(&mut model, f))?;
-        update(terminal, &mut model, watchman.as_ref())?;
+        update(terminal, &mut model, operations)?;
     }
     Ok(())
 }
