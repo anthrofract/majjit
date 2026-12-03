@@ -31,8 +31,8 @@ impl Terminal {
         Ok(())
     }
 
-    pub fn detect_theme(&self) -> Result<ThemeMode> {
-        Ok(terminal_colorsaurus::theme_mode(QueryOptions::default())?)
+    pub fn detect_theme(&self) -> ThemeMode {
+        terminal_colorsaurus::theme_mode(QueryOptions::default()).unwrap_or(ThemeMode::Dark)
     }
 
     pub fn with_suspended<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T> {

@@ -43,7 +43,7 @@ fn run() -> Result<()> {
     let args = Args::parse();
     let repository = JjCommand::jj_ensure_valid_repo(&args.repository)?;
     let mut terminal = Terminal::new()?;
-    let model = Model::new(repository.clone(), args.revisions, terminal.detect_theme()?)?;
+    let model = Model::new(repository.clone(), args.revisions, terminal.detect_theme())?;
     let operations = OperationMonitor::start(&repository)?;
     tui_loop(model, &mut terminal, &operations)
 }
