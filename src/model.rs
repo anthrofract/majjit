@@ -40,13 +40,15 @@ pub enum State {
     Quit,
 }
 
-#[derive(Debug)]
 pub struct TextInputSession {
     pub prompt: String,
     pub textarea: TextArea<'static>,
-    action: TextInputAction,
+    on_submit: OnSubmit,
     pub fuzzy: Option<FuzzyFinderState>,
 }
+
+/// Acts on a text input's submitted value.
+type OnSubmit = Box<dyn FnOnce(&mut Model, String) -> Result<()>>;
 
 #[derive(Debug)]
 pub struct FuzzyFinderState {
@@ -78,69 +80,11 @@ pub struct FilteredCandidate {
 }
 
 #[derive(Debug, Clone)]
-pub enum TextInputAction {
-    SetRevset,
-    Describe,
-    BookmarkCreate,
-    BookmarkDelete,
-    BookmarkForget {
-        include_remotes: bool,
-    },
-    BookmarkRenameFrom,
-    BookmarkRenameTo {
-        old_name: String,
-    },
-    BookmarkSet {
-        mode: BookmarkSetMode,
-    },
-    BookmarkTrack,
-    BookmarkUntrack,
-    Custom,
-    EditTarget,
-    FileTrack,
-    GitFetchBranch,
-    GitFetchRemote,
-    GitPushNamed {
-        change_id: String,
-    },
-    GitPushBookmark,
-    MetaeditAuthor {
-        change_id: String,
-    },
-    MetaeditAuthorTimestamp {
-        change_id: String,
-    },
-    NewAtTarget,
-    NewRevsets,
-    NextPrevOffset {
-        direction: NextPrevDirection,
-        mode: NextPrevMode,
-    },
-    ParallelizeRevset,
-    RebaseCustom,
-    RebaseTarget {
-        source_type: RebaseSourceType,
-        destination_type: RebaseDestinationType,
-    },
-    SelectInRevset,
-    SplitCustom,
-    WorkspaceAddPathOnly,
-    WorkspaceAddNamePrompt,
-    WorkspaceAddPathPrompt {
-        name: String,
-    },
-    WorkspaceForget,
-    WorkspaceRename,
-    NoOp,
-}
-
-#[derive(Debug, Clone)]
 pub struct GlobalArgs {
     pub repository: String,
     pub ignore_immutable: bool,
 }
 
-#[derive(Debug)]
 pub struct Model {
     pub global_args: GlobalArgs,
     pub display_repository: String,
@@ -569,7 +513,11 @@ impl Model {
 
     pub fn select_in_revset(&mut self) {
         let candidates = self.log_revset_candidates(true);
-        self.start_fuzzy_input("Select", candidates, TextInputAction::SelectInRevset);
+        self.start_fuzzy_input(
+            "Select",
+            candidates,
+            Self::apply_select_in_revset_from_input,
+        );
     }
 
     pub fn select_by_description(&mut self) {
@@ -588,7 +536,11 @@ impl Model {
             });
         }
 
-        self.start_fuzzy_input("Select", candidates, TextInputAction::SelectInRevset);
+        self.start_fuzzy_input(
+            "Select",
+            candidates,
+            Self::apply_select_in_revset_from_input,
+        );
     }
 
     pub fn select_by_bookmark(&mut self) {
@@ -607,7 +559,11 @@ impl Model {
             }
         }
 
-        self.start_fuzzy_input("Select", candidates, TextInputAction::SelectInRevset);
+        self.start_fuzzy_input(
+            "Select",
+            candidates,
+            Self::apply_select_in_revset_from_input,
+        );
     }
 
     pub fn select_by_tag(&mut self) {
@@ -626,7 +582,11 @@ impl Model {
             }
         }
 
-        self.start_fuzzy_input("Select", candidates, TextInputAction::SelectInRevset);
+        self.start_fuzzy_input(
+            "Select",
+            candidates,
+            Self::apply_select_in_revset_from_input,
+        );
     }
 
     pub fn select_parent_node(&mut self) -> Result<()> {
@@ -712,7 +672,12 @@ impl Model {
         self.info_list = Some(err.to_string().into_text().unwrap());
     }
 
-    fn start_text_input(&mut self, prompt: &str, initial_text: &str, action: TextInputAction) {
+    fn start_text_input(
+        &mut self,
+        prompt: &str,
+        initial_text: &str,
+        on_submit: impl FnOnce(&mut Model, String) -> Result<()> + 'static,
+    ) {
         let mut textarea = TextArea::new(vec![initial_text.to_string()]);
         textarea.move_cursor(CursorMove::End);
         textarea.set_cursor_line_style(Style::default());
@@ -722,7 +687,7 @@ impl Model {
         self.text_input = Some(TextInputSession {
             prompt: prompt.to_string(),
             textarea,
-            action,
+            on_submit: Box::new(on_submit),
             fuzzy: None,
         });
     }
@@ -761,7 +726,7 @@ impl Model {
         };
 
         if let Some(value) = maybe_value {
-            self.apply_text_input(session.action, value)?;
+            (session.on_submit)(self, value)?;
         }
         Ok(())
     }
@@ -776,10 +741,10 @@ impl Model {
         &mut self,
         prompt: &str,
         mut candidates: Vec<FuzzyCandidate>,
-        action: TextInputAction,
+        on_submit: impl FnOnce(&mut Model, String) -> Result<()> + 'static,
     ) {
         if candidates.is_empty() {
-            self.start_text_input(prompt, "", action);
+            self.start_text_input(prompt, "", on_submit);
             return;
         }
 
@@ -805,7 +770,7 @@ impl Model {
         self.text_input = Some(TextInputSession {
             prompt: prompt.to_string(),
             textarea,
-            action,
+            on_submit: Box::new(on_submit),
             fuzzy: Some(FuzzyFinderState {
                 candidates,
                 filtered,
@@ -955,7 +920,7 @@ impl Model {
         match mode {
             SetRevsetMode::Custom => {
                 let initial_text = self.revset.clone();
-                self.start_text_input("Revset", &initial_text, TextInputAction::SetRevset);
+                self.start_text_input("Revset", &initial_text, Self::apply_set_revset_from_input);
             }
             SetRevsetMode::Default => {
                 let _ = self.apply_set_revset_from_input(DEFAULT_REVSET.to_string());
@@ -1014,7 +979,11 @@ impl Model {
             .and_then(|commit| commit.description_first_line.as_deref())
             .unwrap_or("")
             .to_string();
-        self.start_text_input("Describe", &initial_description, TextInputAction::Describe);
+        self.start_text_input(
+            "Describe",
+            &initial_description,
+            Self::apply_describe_from_input,
+        );
         Ok(())
     }
 
@@ -1028,85 +997,11 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    fn apply_text_input(&mut self, action: TextInputAction, value: String) -> Result<()> {
-        match action {
-            TextInputAction::SetRevset => self.apply_set_revset_from_input(value),
-            TextInputAction::Describe => self.apply_describe_from_input(value),
-            TextInputAction::BookmarkCreate => self.apply_bookmark_create_from_input(value),
-            TextInputAction::BookmarkDelete => self.apply_bookmark_delete_from_input(value),
-            TextInputAction::BookmarkForget { include_remotes } => {
-                self.apply_bookmark_forget_from_input(value, include_remotes)
-            }
-            TextInputAction::BookmarkRenameFrom => {
-                self.start_text_input(
-                    "Bookmark to",
-                    "",
-                    TextInputAction::BookmarkRenameTo { old_name: value },
-                );
-                Ok(())
-            }
-            TextInputAction::BookmarkRenameTo { old_name } => {
-                self.apply_bookmark_rename_from_input(old_name, value)
-            }
-            TextInputAction::BookmarkSet { mode } => {
-                self.apply_bookmark_set_from_input(value, mode)
-            }
-            TextInputAction::BookmarkTrack => self.apply_bookmark_track_from_input(value),
-            TextInputAction::BookmarkUntrack => self.apply_bookmark_untrack_from_input(value),
-            TextInputAction::Custom => self.apply_custom_from_input(value),
-            TextInputAction::EditTarget => self.apply_edit_target_from_input(value),
-            TextInputAction::FileTrack => self.apply_file_track_from_input(value),
-            TextInputAction::GitFetchBranch => self.apply_git_fetch_from_input(Some("-b"), value),
-            TextInputAction::GitFetchRemote => {
-                self.apply_git_fetch_from_input(Some("--remote"), value)
-            }
-            TextInputAction::GitPushNamed { change_id } => {
-                self.apply_git_push_named_from_input(change_id, value)
-            }
-            TextInputAction::GitPushBookmark => self.apply_git_push_from_input(Some("-b"), value),
-            TextInputAction::MetaeditAuthor { change_id } => {
-                self.apply_metaedit_from_input(change_id, "--author", value)
-            }
-            TextInputAction::MetaeditAuthorTimestamp { change_id } => {
-                self.apply_metaedit_from_input(change_id, "--author-timestamp", value)
-            }
-            TextInputAction::NewAtTarget | TextInputAction::NewRevsets => {
-                self.apply_new_from_input(value)
-            }
-            TextInputAction::NextPrevOffset { direction, mode } => {
-                self.apply_next_prev_from_input(direction, mode, value)
-            }
-            TextInputAction::ParallelizeRevset => self.apply_parallelize_from_input(value),
-            TextInputAction::RebaseCustom => self.apply_rebase_custom_from_input(value),
-            TextInputAction::RebaseTarget {
-                source_type,
-                destination_type,
-            } => self.apply_rebase_target_from_input(source_type, destination_type, value),
-            TextInputAction::SelectInRevset => {
-                if let Ok(idx) = value.parse::<usize>() {
-                    self.log_select(idx);
-                }
-                Ok(())
-            }
-            TextInputAction::SplitCustom => self.apply_split_custom_from_input(value),
-            TextInputAction::WorkspaceAddPathOnly => {
-                self.apply_workspace_add_from_input(value, None)
-            }
-            TextInputAction::WorkspaceAddNamePrompt => {
-                self.start_text_input(
-                    "Workspace path",
-                    "",
-                    TextInputAction::WorkspaceAddPathPrompt { name: value },
-                );
-                Ok(())
-            }
-            TextInputAction::WorkspaceAddPathPrompt { name } => {
-                self.apply_workspace_add_from_input(value, Some(name))
-            }
-            TextInputAction::WorkspaceForget => self.apply_workspace_forget_from_input(value),
-            TextInputAction::WorkspaceRename => self.apply_workspace_rename_from_input(value),
-            TextInputAction::NoOp => Ok(()),
+    fn apply_select_in_revset_from_input(&mut self, index: String) -> Result<()> {
+        if let Ok(idx) = index.parse::<usize>() {
+            self.log_select(idx);
         }
+        Ok(())
     }
 
     pub fn show_help(&mut self) {
@@ -1359,7 +1254,11 @@ impl Model {
         if self.get_selected_change_id().is_none() {
             return self.invalid_selection();
         }
-        self.start_text_input("Bookmark create", "", TextInputAction::BookmarkCreate);
+        self.start_text_input(
+            "Bookmark create",
+            "",
+            Self::apply_bookmark_create_from_input,
+        );
         Ok(())
     }
 
@@ -1377,7 +1276,7 @@ impl Model {
         self.start_fuzzy_input(
             "Bookmark delete",
             candidates,
-            TextInputAction::BookmarkDelete,
+            Self::apply_bookmark_delete_from_input,
         );
         Ok(())
     }
@@ -1401,11 +1300,9 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input(
-            "Bookmark forget",
-            candidates,
-            TextInputAction::BookmarkForget { include_remotes },
-        );
+        self.start_fuzzy_input("Bookmark forget", candidates, move |model, names| {
+            model.apply_bookmark_forget_from_input(names, include_remotes)
+        });
         Ok(())
     }
 
@@ -1466,11 +1363,12 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input(
-            "Bookmark rename from",
-            candidates,
-            TextInputAction::BookmarkRenameFrom,
-        );
+        self.start_fuzzy_input("Bookmark rename from", candidates, |model, old_name| {
+            model.start_text_input("Bookmark to", "", move |model, new_name| {
+                model.apply_bookmark_rename_from_input(old_name, new_name)
+            });
+            Ok(())
+        });
         Ok(())
     }
 
@@ -1501,11 +1399,9 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input(
-            "Bookmark set",
-            candidates,
-            TextInputAction::BookmarkSet { mode },
-        );
+        self.start_fuzzy_input("Bookmark set", candidates, move |model, names| {
+            model.apply_bookmark_set_from_input(names, mode)
+        });
         Ok(())
     }
 
@@ -1520,7 +1416,11 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Bookmark track", candidates, TextInputAction::BookmarkTrack);
+        self.start_fuzzy_input(
+            "Bookmark track",
+            candidates,
+            Self::apply_bookmark_track_from_input,
+        );
         Ok(())
     }
 
@@ -1538,7 +1438,7 @@ impl Model {
         self.start_fuzzy_input(
             "Bookmark untrack",
             candidates,
-            TextInputAction::BookmarkUntrack,
+            Self::apply_bookmark_untrack_from_input,
         );
         Ok(())
     }
@@ -1549,7 +1449,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Bookmarks (all)", candidates, TextInputAction::NoOp);
+        self.start_fuzzy_input("Bookmarks (all)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -1559,7 +1459,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Bookmarks (local)", candidates, TextInputAction::NoOp);
+        self.start_fuzzy_input("Bookmarks (local)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -1569,11 +1469,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input(
-            "Bookmarks (tracked remote)",
-            candidates,
-            TextInputAction::NoOp,
-        );
+        self.start_fuzzy_input("Bookmarks (tracked remote)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -1583,11 +1479,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input(
-            "Bookmarks (untracked remote)",
-            candidates,
-            TextInputAction::NoOp,
-        );
+        self.start_fuzzy_input("Bookmarks (untracked remote)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -1597,7 +1489,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Bookmarks (conflicted)", candidates, TextInputAction::NoOp);
+        self.start_fuzzy_input("Bookmarks (conflicted)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -1677,7 +1569,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Edit", candidates, TextInputAction::EditTarget);
+        self.start_fuzzy_input("Edit", candidates, Self::apply_edit_target_from_input);
         Ok(())
     }
 
@@ -1700,7 +1592,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("File track", candidates, TextInputAction::FileTrack);
+        self.start_fuzzy_input("File track", candidates, Self::apply_file_track_from_input);
         Ok(())
     }
 
@@ -1731,7 +1623,9 @@ impl Model {
                     .into_iter()
                     .map(FuzzyCandidate::from_display)
                     .collect();
-                self.start_fuzzy_input("Fetch branch", candidates, TextInputAction::GitFetchBranch);
+                self.start_fuzzy_input("Fetch branch", candidates, |model, branch| {
+                    model.apply_git_fetch_from_input(Some("-b"), branch)
+                });
                 return Ok(());
             }
             GitFetchMode::Remote => {
@@ -1740,7 +1634,9 @@ impl Model {
                     .into_iter()
                     .map(FuzzyCandidate::from_display)
                     .collect();
-                self.start_fuzzy_input("Fetch remote", candidates, TextInputAction::GitFetchRemote);
+                self.start_fuzzy_input("Fetch remote", candidates, |model, remote| {
+                    model.apply_git_fetch_from_input(Some("--remote"), remote)
+                });
                 return Ok(());
             }
         };
@@ -1785,13 +1681,10 @@ impl Model {
                 let Some(change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
                 };
-                self.start_text_input(
-                    "Bookmark name",
-                    "",
-                    TextInputAction::GitPushNamed {
-                        change_id: change_id.to_string(),
-                    },
-                );
+                let change_id = change_id.to_string();
+                self.start_text_input("Bookmark name", "", move |model, name| {
+                    model.apply_git_push_named_from_input(change_id, name)
+                });
                 return Ok(());
             }
             GitPushMode::Bookmark => {
@@ -1800,11 +1693,9 @@ impl Model {
                     .into_iter()
                     .map(FuzzyCandidate::from_display)
                     .collect();
-                self.start_fuzzy_input(
-                    "Push bookmark",
-                    candidates,
-                    TextInputAction::GitPushBookmark,
-                );
+                self.start_fuzzy_input("Push bookmark", candidates, |model, bookmark| {
+                    model.apply_git_push_from_input(Some("-b"), bookmark)
+                });
                 return Ok(());
             }
         };
@@ -1863,23 +1754,17 @@ impl Model {
             MetaeditAction::UpdateAuthor => ("--update-author", None),
             MetaeditAction::ForceRewrite => ("--force-rewrite", None),
             MetaeditAction::SetAuthor => {
-                self.start_text_input(
-                    "Author",
-                    "",
-                    TextInputAction::MetaeditAuthor {
-                        change_id: change_id.to_string(),
-                    },
-                );
+                let change_id = change_id.to_string();
+                self.start_text_input("Author", "", move |model, author| {
+                    model.apply_metaedit_from_input(change_id, "--author", author)
+                });
                 return Ok(());
             }
             MetaeditAction::SetAuthorTimestamp => {
-                self.start_text_input(
-                    "Author timestamp",
-                    "",
-                    TextInputAction::MetaeditAuthorTimestamp {
-                        change_id: change_id.to_string(),
-                    },
-                );
+                let change_id = change_id.to_string();
+                self.start_text_input("Author timestamp", "", move |model, timestamp| {
+                    model.apply_metaedit_from_input(change_id, "--author-timestamp", timestamp)
+                });
                 return Ok(());
             }
         };
@@ -1932,7 +1817,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("New after", candidates, TextInputAction::NewAtTarget);
+        self.start_fuzzy_input("New after", candidates, Self::apply_new_from_input);
         Ok(())
     }
 
@@ -1942,7 +1827,7 @@ impl Model {
     }
 
     pub fn jj_new_revsets(&mut self) -> Result<()> {
-        self.start_text_input("Revsets", "", TextInputAction::NewRevsets);
+        self.start_text_input("Revsets", "", Self::apply_new_from_input);
         Ok(())
     }
 
@@ -1974,11 +1859,9 @@ impl Model {
         offset: bool,
     ) -> Result<()> {
         if offset {
-            self.start_text_input(
-                "Offset",
-                "",
-                TextInputAction::NextPrevOffset { direction, mode },
-            );
+            self.start_text_input("Offset", "", move |model, offset| {
+                model.apply_next_prev_from_input(direction, mode, offset)
+            });
             return Ok(());
         }
 
@@ -2014,7 +1897,7 @@ impl Model {
                 format!("{}::{}", from_change_id, to_change_id)
             }
             ParallelizeSource::Revset => {
-                self.start_text_input("Parallelize revset", "", TextInputAction::ParallelizeRevset);
+                self.start_text_input("Parallelize revset", "", Self::apply_parallelize_from_input);
                 return Ok(());
             }
             ParallelizeSource::Selection => {
@@ -2074,14 +1957,9 @@ impl Model {
         destination_type: RebaseDestinationType,
     ) -> Result<()> {
         let candidates = self.log_revset_candidates(false);
-        self.start_fuzzy_input(
-            "Rebase target",
-            candidates,
-            TextInputAction::RebaseTarget {
-                source_type,
-                destination_type,
-            },
-        );
+        self.start_fuzzy_input("Rebase target", candidates, move |model, destination| {
+            model.apply_rebase_target_from_input(source_type, destination_type, destination)
+        });
         Ok(())
     }
 
@@ -2096,12 +1974,12 @@ impl Model {
     }
 
     pub fn jj_custom(&mut self) -> Result<()> {
-        self.start_text_input("Jj args", "", TextInputAction::Custom);
+        self.start_text_input("Jj args", "", Self::apply_custom_from_input);
         Ok(())
     }
 
     pub fn jj_rebase_custom(&mut self) -> Result<()> {
-        self.start_text_input("Rebase args", "", TextInputAction::RebaseCustom);
+        self.start_text_input("Rebase args", "", Self::apply_rebase_custom_from_input);
         Ok(())
     }
 
@@ -2401,7 +2279,7 @@ impl Model {
     }
 
     pub fn jj_split_custom(&mut self) -> Result<()> {
-        self.start_text_input("Split args", "", TextInputAction::SplitCustom);
+        self.start_text_input("Split args", "", Self::apply_split_custom_from_input);
         Ok(())
     }
 
@@ -2495,16 +2373,19 @@ impl Model {
     }
 
     pub fn jj_workspace_add_path_only(&mut self) -> Result<()> {
-        self.start_text_input("Workspace path", "", TextInputAction::WorkspaceAddPathOnly);
+        self.start_text_input("Workspace path", "", |model, path| {
+            model.apply_workspace_add_from_input(path, None)
+        });
         Ok(())
     }
 
     pub fn jj_workspace_add_named(&mut self) -> Result<()> {
-        self.start_text_input(
-            "Workspace name",
-            "",
-            TextInputAction::WorkspaceAddNamePrompt,
-        );
+        self.start_text_input("Workspace name", "", |model, name| {
+            model.start_text_input("Workspace path", "", move |model, path| {
+                model.apply_workspace_add_from_input(path, Some(name))
+            });
+            Ok(())
+        });
         Ok(())
     }
 
@@ -2530,7 +2411,7 @@ impl Model {
         self.start_fuzzy_input(
             "Workspace forget",
             candidates,
-            TextInputAction::WorkspaceForget,
+            Self::apply_workspace_forget_from_input,
         );
         Ok(())
     }
@@ -2551,7 +2432,7 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Workspaces", candidates, TextInputAction::NoOp);
+        self.start_fuzzy_input("Workspaces", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -2568,7 +2449,7 @@ impl Model {
         self.start_text_input(
             "Rename current workspace to",
             &current,
-            TextInputAction::WorkspaceRename,
+            Self::apply_workspace_rename_from_input,
         );
         Ok(())
     }
