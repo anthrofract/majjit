@@ -977,7 +977,9 @@ impl Model {
                 let _ = self.apply_set_revset_from_input("mutable()".to_string());
             }
             SetRevsetMode::Stack => {
-                let _ = self.apply_set_revset_from_input("trunk() | (trunk()..@)::".to_string());
+                let _ = self.apply_set_revset_from_input(
+                    "local_trunk() | (local_trunk()..@)::".to_string(),
+                );
             }
             SetRevsetMode::Conflicts => {
                 let _ = self.apply_set_revset_from_input("conflicts()".to_string());
@@ -1895,7 +1897,9 @@ impl Model {
                 };
                 JjCommand::jj_new(change_id, &[], self.global_args.clone())
             }
-            NewMode::AfterTrunk => JjCommand::jj_new("trunk()", &[], self.global_args.clone()),
+            NewMode::AfterTrunk => {
+                JjCommand::jj_new("local_trunk()", &[], self.global_args.clone())
+            }
             NewMode::Before => {
                 let Some(change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
@@ -1918,7 +1922,7 @@ impl Model {
 
     pub fn jj_new_after_trunk_sync(&mut self) -> Result<()> {
         let fetch_cmd = JjCommand::jj_git_fetch(None, None, self.global_args.clone());
-        let new_cmd = JjCommand::jj_new("trunk()", &[], self.global_args.clone());
+        let new_cmd = JjCommand::jj_new("local_trunk()", &[], self.global_args.clone());
         self.queue_jj_commands(vec![fetch_cmd.into(), new_cmd.into()])
     }
 
@@ -2050,7 +2054,7 @@ impl Model {
                 };
                 dest_change_id
             }
-            RebaseDestination::Trunk => "trunk()",
+            RebaseDestination::Trunk => "local_trunk()",
             RebaseDestination::Current => "@",
         };
 
@@ -2139,7 +2143,7 @@ impl Model {
             "--branch",
             source_change_id,
             "--onto",
-            "trunk()",
+            "local_trunk()",
             self.global_args.clone(),
         );
         self.queue_jj_command(cmd)
@@ -2155,7 +2159,7 @@ impl Model {
             "--branch",
             source_change_id,
             "--onto",
-            "trunk()",
+            "local_trunk()",
             self.global_args.clone(),
         );
         self.queue_jj_commands(vec![fetch_cmd.into(), rebase_cmd.into()])
@@ -2459,7 +2463,7 @@ impl Model {
                 };
                 let file = self.get_selected_file_path();
                 InteractiveJjCommand::jj_diff_from_to(
-                    "trunk()",
+                    "local_trunk()",
                     to_change_id,
                     file,
                     self.global_args.clone(),

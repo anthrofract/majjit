@@ -164,6 +164,8 @@ impl JjCommandSpec {
             "--config",
             "ui.streampager.interface=full-screen-clear-output",
             "--config",
+            r#"revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())'"#,
+            "--config",
             "template-aliases.\"format_short_change_id(id)\"=format_short_id(id)",
             "--config",
             "template-aliases.\"format_short_id(id)\"=id.shortest(8)",
