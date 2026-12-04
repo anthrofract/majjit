@@ -737,6 +737,20 @@ impl Model {
         }
     }
 
+    /// Inserts pasted text into a plain text input, joining its lines with spaces since the input
+    /// holds a single line
+    pub fn paste_text_input(&mut self, text: &str) {
+        if let Some(session) = self.text_input.as_mut()
+            && session.fuzzy.is_none()
+        {
+            let lines: Vec<_> = text
+                .split(['\r', '\n'])
+                .filter(|line| !line.is_empty())
+                .collect();
+            session.textarea.insert_str(lines.join(" "));
+        }
+    }
+
     fn start_fuzzy_input(
         &mut self,
         prompt: &str,

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use crossterm::{
     cursor::Show,
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -46,8 +46,14 @@ impl Terminal {
     }
 
     fn enter(&mut self) -> Result<()> {
-        let result = enable_raw_mode()
-            .and_then(|()| execute!(stdout(), EnterAlternateScreen, EnableMouseCapture));
+        let result = enable_raw_mode().and_then(|()| {
+            execute!(
+                stdout(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste
+            )
+        });
         if result.is_err() {
             let _ = leave_terminal();
         }
@@ -74,9 +80,10 @@ fn leave_terminal() -> std::io::Result<()> {
     // Do not short-circuit: even a broken output stream must not leave raw mode on.
     let cursor = execute!(stdout(), Show);
     let mouse = execute!(stdout(), DisableMouseCapture);
+    let paste = execute!(stdout(), DisableBracketedPaste);
     let screen = execute!(stdout(), LeaveAlternateScreen);
     let raw = disable_raw_mode();
-    cursor.and(mouse).and(screen).and(raw)
+    cursor.and(mouse).and(paste).and(screen).and(raw)
 }
 
 fn install_panic_hook() {

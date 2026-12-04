@@ -414,6 +414,7 @@ fn poll_terminal_event(model: &mut Model) -> Result<Option<Message>> {
             Event::Mouse(mouse) => {
                 return Ok(handle_mouse(mouse));
             }
+            Event::Paste(text) => model.paste_text_input(&text),
             _ => {}
         }
     }
