@@ -768,7 +768,8 @@ impl JjCommand {
     }
 
     pub fn jj_bookmark_advance(to_change_id: &str, global_args: GlobalArgs) -> Self {
-        let args = ["bookmark", "advance", "--to", to_change_id];
+        let to = format!("heads(first_ancestors({to_change_id}) ~ empty())");
+        let args = ["bookmark", "advance", "--to", &to];
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
