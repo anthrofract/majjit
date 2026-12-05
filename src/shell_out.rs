@@ -41,12 +41,6 @@ struct JjCommandOutput {
     stderr: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkingCopyMode {
-    Snapshot,
-    Ignore,
-}
-
 impl JjCommandSpec {
     fn new(args: &[&str], global_args: GlobalArgs, return_output: ReturnOutput) -> Self {
         Self {
@@ -398,11 +392,7 @@ impl JjCommand {
         Ok(self.0.output(self.0.run_noninteractive()?))
     }
 
-    pub fn jj_log(
-        revset: &str,
-        global_args: GlobalArgs,
-        working_copy_mode: WorkingCopyMode,
-    ) -> Self {
+    pub fn jj_log(revset: &str, global_args: GlobalArgs) -> Self {
         let m = COMMIT_FIELD_MARKER;
         let template = format!(
             r#"stringify(concat(
@@ -421,11 +411,14 @@ impl JjCommand {
                 "{m}"
             )) ++ builtin_log_compact"#,
         );
-        let mut args = vec!["log"];
-        if working_copy_mode == WorkingCopyMode::Ignore {
-            args.push("--ignore-working-copy");
-        }
-        args.extend(["--template", &template, "--revisions", revset]);
+        let args = [
+            "log",
+            "--ignore-working-copy",
+            "--template",
+            &template,
+            "--revisions",
+            revset,
+        ];
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stdout))
     }
 

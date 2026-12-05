@@ -2,8 +2,7 @@ use crate::{
     command_tree::{CommandTree, display_unbound_error_lines},
     log_tree::{JjLog, LogTreeNode, TreePosition, get_parent_tree_position},
     shell_out::{
-        InteractiveJjCommand, JjCommand, JjCommandError, QueuedJjCommand, WorkingCopyMode,
-        open_file_in_editor,
+        InteractiveJjCommand, JjCommand, JjCommandError, QueuedJjCommand, open_file_in_editor,
     },
     terminal::Terminal,
     update::{
@@ -165,13 +164,12 @@ impl Model {
     }
 
     fn sync(&mut self) -> Result<()> {
-        self.sync_with_working_copy_mode(WorkingCopyMode::Snapshot)
+        let operation_id = self.current_operation_id()?;
+        self.load_log(operation_id)
     }
 
-    fn sync_with_working_copy_mode(&mut self, working_copy_mode: WorkingCopyMode) -> Result<()> {
-        let operation_id = self.current_operation_id(working_copy_mode)?;
-        self.jj_log
-            .load_log_tree(&self.global_args, &self.revset, WorkingCopyMode::Ignore)?;
+    fn load_log(&mut self, operation_id: String) -> Result<()> {
+        self.jj_log.load_log_tree(&self.global_args, &self.revset)?;
         self.sync_log_list()?;
         self.reset_log_list_selection()?;
         // Capture the operation before loading the log so a concurrent external
@@ -180,10 +178,8 @@ impl Model {
         Ok(())
     }
 
-    fn current_operation_id(&self, working_copy_mode: WorkingCopyMode) -> Result<String> {
-        if working_copy_mode == WorkingCopyMode::Snapshot {
-            JjCommand::jj_snapshot(self.global_args.clone()).run()?;
-        }
+    fn current_operation_id(&self) -> Result<String> {
+        JjCommand::jj_snapshot(self.global_args.clone()).run()?;
         Ok(JjCommand::jj_current_operation_id(self.global_args.clone())
             .run()?
             .trim()
@@ -196,24 +192,16 @@ impl Model {
         Ok(())
     }
 
-    pub fn refresh(&mut self, working_copy_mode: WorkingCopyMode) -> Result<()> {
-        // Add periods for visual feedback on repeated refreshes
-        let periods = self
-            .info_list
-            .as_ref()
-            .map(|t| t.to_string())
-            .filter(|s| s.starts_with("Refreshed"))
-            .map_or(0, |s| s.matches('.').count() + 3);
+    pub fn refresh(&mut self) -> Result<()> {
+        let operation_id = self.current_operation_id()?;
+        if self.operation_id.as_deref() == Some(operation_id.as_str()) {
+            return Ok(());
+        }
         self.clear();
-        self.sync_with_working_copy_mode(working_copy_mode)?;
-        self.info_list = Some(format!("Refreshed{}", ".".repeat(periods)).into());
-        Ok(())
-    }
-
-    pub fn refresh_if_repository_changed(&mut self) -> Result<()> {
-        let operation_id = self.current_operation_id(WorkingCopyMode::Snapshot)?;
-        if self.operation_id.as_deref() != Some(operation_id.as_str()) {
-            self.refresh(WorkingCopyMode::Ignore)?;
+        let selected_change_id = self.get_selected_change_id().map(String::from);
+        self.load_log(operation_id)?;
+        if let Some(commit) = selected_change_id.and_then(|id| self.jj_log.get_commit(&id)) {
+            self.log_select(commit.flat_log_idx());
         }
         Ok(())
     }

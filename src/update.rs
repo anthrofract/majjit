@@ -1,7 +1,6 @@
 use crate::{
     model::{Model, State},
     op_heads::OperationMonitor,
-    shell_out::WorkingCopyMode,
     terminal::Terminal,
 };
 use anyhow::Result;
@@ -101,10 +100,7 @@ pub enum Message {
         destination_type: RebaseDestinationType,
     },
     Redo,
-    Refresh {
-        working_copy_mode: WorkingCopyMode,
-    },
-    RefreshIfRepositoryChanged,
+    Refresh,
     Resolve,
     Restore {
         mode: RestoreMode,
@@ -401,7 +397,7 @@ pub fn update(
 
 fn poll_operation_event(model: &Model, operations: &OperationMonitor) -> Result<Option<Message>> {
     if !model.has_queued_jj_commands() && operations.take_change()? {
-        return Ok(Some(Message::RefreshIfRepositoryChanged));
+        return Ok(Some(Message::Refresh));
     }
 
     Ok(None)
@@ -482,9 +478,7 @@ fn handle_key(model: &mut Model, key: event::KeyEvent) -> Option<Message> {
         KeyCode::Right | KeyCode::Char('l') => Some(Message::MoveIn),
         KeyCode::Char('H') => Some(Message::SelectParentNode),
         KeyCode::Char(' ') => None,
-        KeyCode::Backspace => Some(Message::Refresh {
-            working_copy_mode: WorkingCopyMode::Snapshot,
-        }),
+        KeyCode::Backspace => Some(Message::Refresh),
         KeyCode::Tab => Some(Message::ToggleLogListFold),
         KeyCode::Esc => Some(Message::Clear),
         KeyCode::Char('@') => Some(Message::SelectCurrentWorkingCopy),
@@ -521,8 +515,7 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
             model.quit();
             Ok(())
         }
-        Message::Refresh { working_copy_mode } => model.refresh(working_copy_mode),
-        Message::RefreshIfRepositoryChanged => model.refresh_if_repository_changed(),
+        Message::Refresh => model.refresh(),
         Message::SetRevset { mode } => {
             model.set_revset(mode);
             Ok(())
