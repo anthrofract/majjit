@@ -236,9 +236,15 @@ impl CommandTree {
             ),
             (
                 "Bookmark",
-                "Advance to selection",
+                "Advance to selection (skip empty)",
                 vec![KeyCode::Char('b'), KeyCode::Char('a')],
-                CommandTreeNode::new_action(Message::BookmarkAdvance),
+                CommandTreeNode::new_action(Message::BookmarkAdvance { skip_empty: true }),
+            ),
+            (
+                "Bookmark",
+                "Advance to selection",
+                vec![KeyCode::Char('b'), KeyCode::Char('A')],
+                CommandTreeNode::new_action(Message::BookmarkAdvance { skip_empty: false }),
             ),
             (
                 "Bookmark",

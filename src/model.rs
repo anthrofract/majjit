@@ -1320,11 +1320,12 @@ impl Model {
         Ok(())
     }
 
-    pub fn jj_bookmark_advance(&mut self) -> Result<()> {
+    pub fn jj_bookmark_advance(&mut self, skip_empty: bool) -> Result<()> {
         let Some(to_change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
-        let cmd = JjCommand::jj_bookmark_advance(to_change_id, self.global_args.clone());
+        let cmd =
+            JjCommand::jj_bookmark_advance(to_change_id, skip_empty, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 

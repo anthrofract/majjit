@@ -767,8 +767,16 @@ impl JjCommand {
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_bookmark_advance(to_change_id: &str, global_args: GlobalArgs) -> Self {
-        let to = format!("heads(first_ancestors({to_change_id}) ~ empty())");
+    pub fn jj_bookmark_advance(
+        to_change_id: &str,
+        skip_empty: bool,
+        global_args: GlobalArgs,
+    ) -> Self {
+        let to = if skip_empty {
+            format!("heads(first_ancestors({to_change_id}) ~ empty())")
+        } else {
+            to_change_id.to_string()
+        };
         let args = ["bookmark", "advance", "--to", &to];
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }

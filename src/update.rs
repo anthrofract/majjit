@@ -23,7 +23,9 @@ pub enum Message {
     BookmarkForget {
         include_remotes: bool,
     },
-    BookmarkAdvance,
+    BookmarkAdvance {
+        skip_empty: bool,
+    },
     BookmarkListAll,
     BookmarkListLocal,
     BookmarkListTracked,
@@ -601,7 +603,7 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
         Message::BookmarkCreate => model.jj_bookmark_create(),
         Message::BookmarkDelete => model.jj_bookmark_delete(),
         Message::BookmarkForget { include_remotes } => model.jj_bookmark_forget(include_remotes),
-        Message::BookmarkAdvance => model.jj_bookmark_advance(),
+        Message::BookmarkAdvance { skip_empty } => model.jj_bookmark_advance(skip_empty),
         Message::BookmarkListAll => model.jj_bookmark_list_all(),
         Message::BookmarkListLocal => model.jj_bookmark_list_local(),
         Message::BookmarkListTracked => model.jj_bookmark_list_tracked(),
