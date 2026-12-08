@@ -155,12 +155,14 @@ impl Model {
 
     fn reset_log_list_selection(&mut self) -> Result<()> {
         // Start with @ selected and unfolded
-        let list_idx = match self.jj_log.get_current_commit() {
-            None => 0,
-            Some(commit) => commit.flat_log_idx(),
-        };
+        self.jj_log.unfold_current_commit(&self.global_args)?;
+        self.sync_log_list()?;
+        let list_idx = self
+            .jj_log
+            .get_current_commit()
+            .map_or(0, |commit| commit.flat_log_idx());
         self.log_select(list_idx);
-        self.toggle_current_fold()
+        Ok(())
     }
 
     fn sync(&mut self) -> Result<()> {
@@ -170,7 +172,6 @@ impl Model {
 
     fn load_log(&mut self, operation_id: String) -> Result<()> {
         self.jj_log.load_log_tree(&self.global_args, &self.revset)?;
-        self.sync_log_list()?;
         self.reset_log_list_selection()?;
         // Capture the operation before loading the log so a concurrent external
         // operation cannot be mistaken for one already displayed.
@@ -453,6 +454,11 @@ impl Model {
         if let Some(commit) = self.jj_log.get_current_commit() {
             self.log_select(commit.flat_log_idx());
         }
+    }
+
+    pub fn reset_log_view(&mut self) -> Result<()> {
+        self.jj_log.reset_folds();
+        self.reset_log_list_selection()
     }
 
     fn log_revset_candidates(&self, with_log_idx_targets: bool) -> Vec<FuzzyCandidate> {

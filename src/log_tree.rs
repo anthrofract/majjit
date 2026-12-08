@@ -108,6 +108,34 @@ impl JjLog {
         })
     }
 
+    pub fn reset_folds(&mut self) {
+        for item in &mut self.log_tree {
+            let CommitOrText::Commit(commit) = item else {
+                continue;
+            };
+            commit.unfolded = false;
+            for file_diff in &mut commit.file_diffs {
+                file_diff.unfolded = false;
+                for diff_hunk in &mut file_diff.diff_hunks {
+                    diff_hunk.unfolded = true;
+                }
+            }
+        }
+    }
+
+    pub fn unfold_current_commit(&mut self, global_args: &GlobalArgs) -> Result<()> {
+        let current_commit = self.log_tree.iter_mut().find_map(|item| match item {
+            CommitOrText::Commit(commit) if commit.current_working_copy => Some(commit),
+            _ => None,
+        });
+        if let Some(commit) = current_commit
+            && commit.is_folded()
+        {
+            commit.toggle_fold(global_args)?;
+        }
+        Ok(())
+    }
+
     pub fn get_commit(&self, change_id: &str) -> Option<&Commit> {
         self.log_tree.iter().find_map(|item| match item {
             CommitOrText::Commit(commit) if commit.change_id == change_id => Some(commit),

@@ -101,6 +101,7 @@ pub enum Message {
     },
     Redo,
     Refresh,
+    ResetLogView,
     Resolve,
     Restore {
         mode: RestoreMode,
@@ -480,6 +481,7 @@ fn handle_key(model: &mut Model, key: event::KeyEvent) -> Option<Message> {
         KeyCode::Char(' ') => None,
         KeyCode::Backspace => Some(Message::Refresh),
         KeyCode::Tab => Some(Message::ToggleLogListFold),
+        KeyCode::Esc if model.info_list.is_none() => Some(Message::ResetLogView),
         KeyCode::Esc => Some(Message::Clear),
         KeyCode::Char('@') => Some(Message::SelectCurrentWorkingCopy),
         KeyCode::Char('I') => Some(Message::ToggleIgnoreImmutable),
@@ -516,6 +518,7 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
             Ok(())
         }
         Message::Refresh => model.refresh(),
+        Message::ResetLogView => model.reset_log_view(),
         Message::SetRevset { mode } => {
             model.set_revset(mode);
             Ok(())
