@@ -7,23 +7,9 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, List, Paragraph},
 };
-use terminal_colorsaurus::ThemeMode;
+use terminal_colorsaurus::{Color as PaletteColor, ColorPalette};
 
-const FUZZY_HIGHLIGHT_COLOR: Color = Color::Rgb(0xC9, 0x8E, 0x56);
-
-fn selection_color(terminal_theme_mode: ThemeMode) -> Color {
-    match terminal_theme_mode {
-        ThemeMode::Dark => Color::Rgb(40, 42, 54),
-        ThemeMode::Light => Color::Indexed(7),
-    }
-}
-
-fn saved_selection_color(terminal_theme_mode: ThemeMode) -> Color {
-    match terminal_theme_mode {
-        ThemeMode::Dark => Color::Rgb(33, 35, 45),
-        ThemeMode::Light => Color::Indexed(6),
-    }
-}
+const FUZZY_HIGHLIGHT_COLOR: Color = Color::LightYellow;
 
 pub fn view(model: &mut Model, frame: &mut Frame) {
     let saved_indices = model.get_saved_selection_flat_log_idxs();
@@ -33,7 +19,7 @@ pub fn view(model: &mut Model, frame: &mut Frame) {
         &mut model.log_list_cache,
         &model.log_list,
         saved_indices,
-        model.theme,
+        model.selection_colors,
     );
     frame.render_stateful_widget(log_list, layout[1], &mut model.log_list_state);
     model.log_list_layout = layout[1];
@@ -93,17 +79,17 @@ fn cached_log_list<'a>(
     cache: &'a mut Option<List<'static>>,
     log_items: &[Text<'static>],
     saved_indices: (Option<usize>, Option<usize>),
-    theme: ThemeMode,
+    selection_colors: SelectionColors,
 ) -> &'a List<'static> {
     cache.get_or_insert_with(|| {
         let mut log_items = log_items.to_vec();
         for idx in [saved_indices.0, saved_indices.1].into_iter().flatten() {
             if let Some(item) = log_items.get_mut(idx) {
-                apply_saved_selection_highlight(item, saved_selection_color(theme));
+                apply_saved_selection_highlight(item, selection_colors.saved);
             }
         }
         List::new(log_items)
-            .highlight_style(Style::new().bold().bg(selection_color(theme)))
+            .highlight_style(Style::new().bold().bg(selection_colors.selected))
             .scroll_padding(LOG_LIST_SCROLL_PADDING)
     })
 }
@@ -129,7 +115,7 @@ fn render_info_list(model: &Model) -> Option<List<'static>> {
 }
 
 fn render_text_input(model: &mut Model, frame: &mut Frame, area: Rect) {
-    let terminal_theme_mode = model.theme;
+    let selection_color = model.selection_colors.selected;
     let Some(text_input) = model.text_input.as_mut() else {
         model.fuzzy_viewport_height = 0;
         return;
@@ -169,14 +155,14 @@ fn render_text_input(model: &mut Model, frame: &mut Frame, area: Rect) {
         .unwrap_or(0);
 
     if let Some(candidates_area) = candidates_area {
-        render_fuzzy_candidates(terminal_theme_mode, text_input, frame, candidates_area);
+        render_fuzzy_candidates(selection_color, text_input, frame, candidates_area);
     }
 
     render_prompt_and_textarea(text_input, frame, input_line_area);
 }
 
 fn render_fuzzy_candidates(
-    terminal_theme_mode: ThemeMode,
+    selection_color: Color,
     text_input: &TextInputSession,
     frame: &mut Frame,
     area: Rect,
@@ -201,7 +187,7 @@ fn render_fuzzy_candidates(
         let is_selected = filter_idx == fuzzy.selected;
 
         let line = build_highlighted_line(
-            terminal_theme_mode,
+            selection_color,
             text,
             &candidate.match_positions,
             is_selected,
@@ -214,7 +200,7 @@ fn render_fuzzy_candidates(
             height: 1,
         };
         let paragraph = if is_selected {
-            Paragraph::new(line).style(Style::default().bg(selection_color(terminal_theme_mode)))
+            Paragraph::new(line).style(Style::default().bg(selection_color))
         } else {
             Paragraph::new(line)
         };
@@ -223,13 +209,13 @@ fn render_fuzzy_candidates(
 }
 
 fn build_highlighted_line<'a>(
-    terminal_theme_mode: ThemeMode,
+    selection_color: Color,
     text: &str,
     match_positions: &[usize],
     is_selected: bool,
 ) -> Line<'a> {
     let base_style = if is_selected {
-        Style::default().bg(selection_color(terminal_theme_mode))
+        Style::default().bg(selection_color)
     } else {
         Style::default()
     };
@@ -311,4 +297,40 @@ fn render_prompt_and_textarea(text_input: &mut TextInputSession, frame: &mut Fra
             },
         );
     }
+}
+
+/// Row backgrounds tinted toward the terminal's foreground so they fit any theme
+#[derive(Clone, Copy)]
+pub struct SelectionColors {
+    selected: Color,
+    saved: Color,
+}
+
+impl SelectionColors {
+    pub fn new(palette: Option<&ColorPalette>) -> Self {
+        // Gruvbox dark hard background and foreground, used when the query fails
+        let fallback_background = PaletteColor::rgb(0x1616, 0x1616, 0x1616);
+        let fallback_foreground = PaletteColor::rgb(0xebeb, 0xdbdb, 0xb2b2);
+        let (background, foreground) = palette
+            .map_or((&fallback_background, &fallback_foreground), |palette| {
+                (&palette.background, &palette.foreground)
+            });
+        Self {
+            selected: blend(background, foreground, 0.07),
+            saved: blend(background, foreground, 0.035),
+        }
+    }
+}
+
+fn blend(background: &PaletteColor, foreground: &PaletteColor, amount: f32) -> Color {
+    let mix = |background: u16, foreground: u16| {
+        let background = f32::from(background);
+        let mixed = background + (f32::from(foreground) - background) * amount;
+        (mixed / 257.0).round() as u8
+    };
+    Color::Rgb(
+        mix(background.r, foreground.r),
+        mix(background.g, foreground.g),
+        mix(background.b, foreground.b),
+    )
 }

@@ -13,6 +13,7 @@ use crate::{
         SetRevsetMode, SignAction, SimplifyParentsMode, SplitDestination, SplitDestinationType,
         SquashMode, ViewMode,
     },
+    view::SelectionColors,
 };
 use ansi_to_tui::IntoText;
 use anyhow::Result;
@@ -24,7 +25,7 @@ use ratatui::{
     widgets::{List, ListState},
 };
 use ratatui_textarea::{CursorMove, TextArea};
-use terminal_colorsaurus::ThemeMode;
+use terminal_colorsaurus::ColorPalette;
 
 pub const DEFAULT_REVSET: &str =
     "present(@) | ancestors(immutable_heads().., 32) | remote_bookmarks() | root()";
@@ -88,7 +89,7 @@ pub struct Model {
     pub global_args: GlobalArgs,
     pub display_repository: String,
     pub revset: String,
-    pub theme: ThemeMode,
+    pub selection_colors: SelectionColors,
     pub state: State,
     command_tree: CommandTree,
     command_keys: Vec<KeyCode>,
@@ -116,7 +117,11 @@ enum ScrollDirection {
 }
 
 impl Model {
-    pub fn new(repository: String, revset: String, terminal_theme_mode: ThemeMode) -> Result<Self> {
+    pub fn new(
+        repository: String,
+        revset: String,
+        color_palette: Option<ColorPalette>,
+    ) -> Result<Self> {
         let mut model = Self {
             state: State::default(),
             command_tree: CommandTree::new(),
@@ -137,7 +142,7 @@ impl Model {
             info_list: None,
             text_input: None,
             display_repository: format_repository_for_display(&repository),
-            theme: terminal_theme_mode,
+            selection_colors: SelectionColors::new(color_palette.as_ref()),
             global_args: GlobalArgs {
                 repository,
                 ignore_immutable: false,

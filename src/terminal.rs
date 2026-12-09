@@ -10,7 +10,7 @@ use std::{
     io::{Stdout, stdout},
     panic,
 };
-use terminal_colorsaurus::{QueryOptions, ThemeMode};
+use terminal_colorsaurus::{ColorPalette, QueryOptions};
 
 pub struct Terminal {
     backend: ratatui::Terminal<CrosstermBackend<Stdout>>,
@@ -31,8 +31,8 @@ impl Terminal {
         Ok(())
     }
 
-    pub fn detect_theme(&self) -> ThemeMode {
-        terminal_colorsaurus::theme_mode(QueryOptions::default()).unwrap_or(ThemeMode::Dark)
+    pub fn query_color_palette(&self) -> Option<ColorPalette> {
+        terminal_colorsaurus::color_palette(QueryOptions::default()).ok()
     }
 
     pub fn with_suspended<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T> {
