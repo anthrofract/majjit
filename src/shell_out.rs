@@ -855,10 +855,9 @@ impl JjCommand {
     pub fn jj_bookmark_move(
         from_change_id: &str,
         to_change_id: &str,
-        allow_backwards: bool,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec![
+        let args = [
             "bookmark",
             "move",
             "--from",
@@ -866,9 +865,6 @@ impl JjCommand {
             "--to",
             to_change_id,
         ];
-        if allow_backwards {
-            args.push("--allow-backwards");
-        }
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
@@ -881,16 +877,8 @@ impl JjCommand {
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_bookmark_set(
-        bookmark_names: &str,
-        change_id: &str,
-        allow_backwards: bool,
-        global_args: GlobalArgs,
-    ) -> Self {
-        let mut args = vec!["bookmark", "set", bookmark_names, "--revision", change_id];
-        if allow_backwards {
-            args.push("--allow-backwards");
-        }
+    pub fn jj_bookmark_set(bookmark_names: &str, change_id: &str, global_args: GlobalArgs) -> Self {
+        let args = ["bookmark", "set", bookmark_names, "--revision", change_id];
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 

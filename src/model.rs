@@ -6,12 +6,12 @@ use crate::{
     },
     terminal::Terminal,
     update::{
-        AbandonMode, AbsorbMode, BookmarkMoveMode, BookmarkSetMode, DuplicateDestination,
-        DuplicateDestinationType, GitFetchMode, GitPushMode, InterdiffMode, Message,
-        MetaeditAction, NewMode, NextPrevDirection, NextPrevMode, ParallelizeSource,
-        RebaseDestination, RebaseDestinationType, RebaseSourceType, RestoreMode, RevertDestination,
-        RevertDestinationType, RevertRevision, SetRevsetMode, SignAction, SimplifyParentsMode,
-        SplitDestination, SplitDestinationType, SquashMode, ViewMode,
+        AbandonMode, AbsorbMode, DuplicateDestination, DuplicateDestinationType, GitFetchMode,
+        GitPushMode, InterdiffMode, Message, MetaeditAction, NewMode, NextPrevDirection,
+        NextPrevMode, ParallelizeSource, RebaseDestination, RebaseDestinationType,
+        RebaseSourceType, RestoreMode, RevertDestination, RevertDestinationType, RevertRevision,
+        SetRevsetMode, SignAction, SimplifyParentsMode, SplitDestination, SplitDestinationType,
+        SquashMode, ViewMode,
     },
 };
 use ansi_to_tui::IntoText;
@@ -1323,33 +1323,15 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_move(&mut self, mode: BookmarkMoveMode) -> Result<()> {
-        let (from_change_id, to_change_id, allow_backwards) = match mode {
-            BookmarkMoveMode::Default => {
-                let Some(from_change_id) = self.get_saved_change_id() else {
-                    return self.invalid_selection();
-                };
-                let Some(to_change_id) = self.get_selected_change_id() else {
-                    return self.invalid_selection();
-                };
-                (from_change_id.to_string(), to_change_id.to_string(), false)
-            }
-            BookmarkMoveMode::AllowBackwards => {
-                let Some(from_change_id) = self.get_saved_change_id() else {
-                    return self.invalid_selection();
-                };
-                let Some(to_change_id) = self.get_selected_change_id() else {
-                    return self.invalid_selection();
-                };
-                (from_change_id.to_string(), to_change_id.to_string(), true)
-            }
+    pub fn jj_bookmark_move(&mut self) -> Result<()> {
+        let Some(from_change_id) = self.get_saved_change_id() else {
+            return self.invalid_selection();
         };
-        let cmd = JjCommand::jj_bookmark_move(
-            &from_change_id,
-            &to_change_id,
-            allow_backwards,
-            self.global_args.clone(),
-        );
+        let Some(to_change_id) = self.get_selected_change_id() else {
+            return self.invalid_selection();
+        };
+        let cmd =
+            JjCommand::jj_bookmark_move(from_change_id, to_change_id, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
@@ -1381,25 +1363,15 @@ impl Model {
         Ok(())
     }
 
-    fn apply_bookmark_set_from_input(
-        &mut self,
-        bookmark_names: String,
-        mode: BookmarkSetMode,
-    ) -> Result<()> {
+    fn apply_bookmark_set_from_input(&mut self, bookmark_names: String) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
-        let allow_backwards = mode == BookmarkSetMode::AllowBackwards;
-        let cmd = JjCommand::jj_bookmark_set(
-            &bookmark_names,
-            change_id,
-            allow_backwards,
-            self.global_args.clone(),
-        );
+        let cmd = JjCommand::jj_bookmark_set(&bookmark_names, change_id, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_set(&mut self, mode: BookmarkSetMode) -> Result<()> {
+    pub fn jj_bookmark_set(&mut self) -> Result<()> {
         if self.get_selected_change_id().is_none() {
             return self.invalid_selection();
         }
@@ -1408,8 +1380,8 @@ impl Model {
             .into_iter()
             .map(FuzzyCandidate::from_display)
             .collect();
-        self.start_fuzzy_input("Bookmark set", candidates, move |model, names| {
-            model.apply_bookmark_set_from_input(names, mode)
+        self.start_fuzzy_input("Bookmark set", candidates, |model, names| {
+            model.apply_bookmark_set_from_input(names)
         });
         Ok(())
     }

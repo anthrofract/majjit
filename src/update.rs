@@ -30,13 +30,9 @@ pub enum Message {
     BookmarkListTracked,
     BookmarkListUntracked,
     BookmarkListConflicted,
-    BookmarkMove {
-        mode: BookmarkMoveMode,
-    },
+    BookmarkMove,
     BookmarkRename,
-    BookmarkSet {
-        mode: BookmarkSetMode,
-    },
+    BookmarkSet,
     BookmarkTrack,
     BookmarkUntrack,
     Clear,
@@ -179,18 +175,6 @@ pub enum AbandonMode {
 pub enum AbsorbMode {
     Default,
     Into,
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum BookmarkMoveMode {
-    AllowBackwards,
-    Default,
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum BookmarkSetMode {
-    AllowBackwards,
-    Default,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -605,9 +589,9 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
         Message::BookmarkListTracked => model.jj_bookmark_list_tracked(),
         Message::BookmarkListUntracked => model.jj_bookmark_list_untracked(),
         Message::BookmarkListConflicted => model.jj_bookmark_list_conflicted(),
-        Message::BookmarkMove { mode } => model.jj_bookmark_move(mode),
+        Message::BookmarkMove => model.jj_bookmark_move(),
         Message::BookmarkRename => model.jj_bookmark_rename(),
-        Message::BookmarkSet { mode } => model.jj_bookmark_set(mode),
+        Message::BookmarkSet => model.jj_bookmark_set(),
         Message::BookmarkTrack => model.jj_bookmark_track(),
         Message::BookmarkUntrack => model.jj_bookmark_untrack(),
         Message::Commit => model.jj_commit(),

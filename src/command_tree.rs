@@ -1,10 +1,9 @@
 use crate::update::{
-    AbandonMode, AbsorbMode, BookmarkMoveMode, BookmarkSetMode, DuplicateDestination,
-    DuplicateDestinationType, GitFetchMode, GitPushMode, InterdiffMode, Message, MetaeditAction,
-    NewMode, NextPrevDirection, NextPrevMode, ParallelizeSource, RebaseDestination,
-    RebaseDestinationType, RebaseSourceType, RestoreMode, RevertDestination, RevertDestinationType,
-    RevertRevision, SetRevsetMode, SignAction, SimplifyParentsMode, SplitDestination,
-    SplitDestinationType, SquashMode, ViewMode,
+    AbandonMode, AbsorbMode, DuplicateDestination, DuplicateDestinationType, GitFetchMode,
+    GitPushMode, InterdiffMode, Message, MetaeditAction, NewMode, NextPrevDirection, NextPrevMode,
+    ParallelizeSource, RebaseDestination, RebaseDestinationType, RebaseSourceType, RestoreMode,
+    RevertDestination, RevertDestinationType, RevertRevision, SetRevsetMode, SignAction,
+    SimplifyParentsMode, SplitDestination, SplitDestinationType, SquashMode, ViewMode,
 };
 use crossterm::event::KeyCode;
 use indexmap::IndexMap;
@@ -309,28 +308,7 @@ impl CommandTree {
                     KeyCode::Char('m'),
                     KeyCode::Enter,
                 ],
-                CommandTreeNode::new_action(Message::BookmarkMove {
-                    mode: BookmarkMoveMode::Default,
-                }),
-            ),
-            (
-                "Bookmark move",
-                "Selected bookmark to destination (allow backwards)",
-                vec![KeyCode::Char('b'), KeyCode::Char('m'), KeyCode::Char('M')],
-                CommandTreeNode::new_action_with_children(Message::SaveSelection),
-            ),
-            (
-                "Move bookmark to (allow backwards)",
-                "Select destination",
-                vec![
-                    KeyCode::Char('b'),
-                    KeyCode::Char('m'),
-                    KeyCode::Char('M'),
-                    KeyCode::Enter,
-                ],
-                CommandTreeNode::new_action(Message::BookmarkMove {
-                    mode: BookmarkMoveMode::AllowBackwards,
-                }),
+                CommandTreeNode::new_action(Message::BookmarkMove),
             ),
             (
                 "Bookmark",
@@ -376,17 +354,7 @@ impl CommandTree {
                 "Bookmark",
                 "Set to selection",
                 vec![KeyCode::Char('b'), KeyCode::Char('s')],
-                CommandTreeNode::new_action(Message::BookmarkSet {
-                    mode: BookmarkSetMode::Default,
-                }),
-            ),
-            (
-                "Bookmark",
-                "Set to selection (allow backwards)",
-                vec![KeyCode::Char('b'), KeyCode::Char('S')],
-                CommandTreeNode::new_action(Message::BookmarkSet {
-                    mode: BookmarkSetMode::AllowBackwards,
-                }),
+                CommandTreeNode::new_action(Message::BookmarkSet),
             ),
             (
                 "Commands",

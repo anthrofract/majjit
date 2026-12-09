@@ -264,9 +264,9 @@ impl DiffStat {
         })
     }
 
-    fn render(&self, graph_indent: &str) -> Line<'static> {
-        Line::from(vec![
-            Span::raw(graph_indent.to_string()),
+    fn render(&self, graph_indent: &[Span<'static>]) -> Line<'static> {
+        let mut spans = graph_indent.to_vec();
+        spans.extend([
             Span::raw("  "),
             Span::styled(
                 format!("~{}", self.files_changed),
@@ -282,7 +282,8 @@ impl DiffStat {
                 format!("-{}", self.lines_deleted),
                 Style::default().fg(Color::Red),
             ),
-        ])
+        ]);
+        Line::from(spans)
     }
 }
 
@@ -302,14 +303,14 @@ pub struct Commit {
     _timestamp: String,
     /// Line 1 graph gutter (graph chars + symbol), ANSI styling preserved.
     line1_gutter_ansi: String,
-    /// Line 2 graph gutter, ANSI-stripped.
-    line2_graph_chars: String,
+    /// Line 2 graph gutter, ANSI styling preserved.
+    line2_gutter_ansi: String,
     /// Line 1 styled display portion (after the trailing marker).
     line1_ansi: String,
     /// Line 2 styled display portion (the description).
     line2_ansi: String,
     /// Indent prefix for child rows so they line up under this commit's gutter.
-    graph_indent: String,
+    graph_indent: Vec<Span<'static>>,
     unfolded: bool,
     loaded: bool,
     diff_stat: Option<DiffStat>,
@@ -343,9 +344,12 @@ impl Commit {
         ] = fields;
 
         // Line 2 is optional (the root commit is single-line).
-        let (line2_graph_chars, line2_ansi) =
+        let (line2_gutter_ansi, line2_ansi) =
             line2.as_deref().map(split_line2_gutter).unwrap_or_default();
-        let graph_indent = derive_graph_indent(&strip_ansi(&line1_gutter_ansi), &line2_graph_chars);
+        let graph_indent = derive_graph_indent(
+            &styled_chars(&line1_gutter_ansi)?,
+            &styled_chars(&line2_gutter_ansi)?,
+        );
 
         Ok(Commit {
             change_id,
@@ -361,7 +365,7 @@ impl Commit {
             bookmarks: bookmarks.split_whitespace().map(str::to_string).collect(),
             tags: tags.split_whitespace().map(str::to_string).collect(),
             line1_gutter_ansi,
-            line2_graph_chars,
+            line2_gutter_ansi,
             line1_ansi,
             line2_ansi,
             graph_indent,
@@ -418,24 +422,41 @@ fn split_line1(line1: &str) -> Result<(String, [String; COMMIT_NUM_FIELDS], Stri
 
 /// Build a child-row indent prefix. Vertical connectors in line 2 are
 /// surviving branches; a `─` sweep over a line 1 `│` also keeps that branch.
-/// The trailing space jj puts before line 2's content is dropped.
-fn derive_graph_indent(line1_clean: &str, line2_graph_chars: &str) -> String {
-    let line2 = line2_graph_chars.chars();
-    let line2_trimmed = line2.clone().take(line2.count().saturating_sub(1));
-    let line1 = line1_clean.chars().chain(std::iter::repeat(' '));
-    line2_trimmed
-        .zip(line1)
-        .map(|(c2, c1)| match (c2, c1) {
-            ('│' | '├' | '┤' | '┬' | '╭' | '╮' | '┼', _) | ('─', '│') => '│',
-            _ => ' ',
-        })
-        .collect()
+/// Each connector keeps the color of the branch it continues. The trailing
+/// space jj puts before line 2's content is dropped.
+fn derive_graph_indent(line1: &[(char, Style)], line2: &[(char, Style)]) -> Vec<Span<'static>> {
+    let line2_trimmed = &line2[..line2.len().saturating_sub(1)];
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (i, &(c2, style2)) in line2_trimmed.iter().enumerate() {
+        let (c1, style1) = line1.get(i).copied().unwrap_or((' ', Style::default()));
+        let (c, style) = match (c2, c1) {
+            ('│' | '├' | '┤' | '┬' | '╭' | '╮' | '┼', _) => ('│', style2),
+            ('─', '│') => ('│', style1),
+            _ => (' ', Style::default()),
+        };
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(c),
+            _ => spans.push(Span::styled(c.to_string(), style)),
+        }
+    }
+    spans
+}
+
+/// Split an ANSI string's first line into characters with their styles.
+fn styled_chars(ansi: &str) -> Result<Vec<(char, Style)>> {
+    let mut chars = Vec::new();
+    if let Some(line) = ansi.into_text()?.lines.into_iter().next() {
+        for span in line.spans {
+            chars.extend(span.content.chars().map(|c| (c, span.style)));
+        }
+    }
+    Ok(chars)
 }
 
 /// Split a line 2 ANSI string into its leading graph gutter and the styled
-/// description. Gutter chars never carry ANSI styling.
+/// description. Gutter chars may carry graph line colors.
 fn split_line2_gutter(line2_ansi: &str) -> (String, String) {
-    let re = Regex::new(r"^([ │├┤┬┴╭╮╯╰─┼]*)(.*)").unwrap();
+    let re = Regex::new(r"^((?:(?:\x1b\[[0-9;]*m)*[ │├┤┬┴╭╮╯╰─┼])*)(.*)").unwrap();
     let caps = re.captures(line2_ansi).unwrap();
     (caps[1].to_string(), caps[2].to_string())
 }
@@ -454,10 +475,12 @@ impl LogTreeNode for Commit {
         line1.extend(self.line1_ansi.into_text()?.lines[0].spans.clone());
         let mut lines = vec![line1];
         if !self.line2_ansi.is_empty() {
-            let mut line2 = Line::from(vec![
-                Span::raw(self.line2_graph_chars.clone()),
-                Span::raw(" "),
-            ]);
+            let mut line2 = Line::from(Vec::new());
+            if let Some(gutter_line) = self.line2_gutter_ansi.into_text()?.lines.into_iter().next()
+            {
+                line2.spans.extend(gutter_line.spans);
+            }
+            line2.spans.push(Span::raw(" "));
             line2.extend(self.line2_ansi.into_text()?.lines[0].spans.clone());
             lines.push(line2);
         };
@@ -569,7 +592,7 @@ pub struct FileDiff {
     pub path: String,
     description: String,
     status: FileDiffStatus,
-    graph_indent: String,
+    graph_indent: Vec<Span<'static>>,
     unfolded: bool,
     loaded: bool,
     diff_hunks: Vec<DiffHunk>,
@@ -577,7 +600,11 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
-    fn new(change_id: String, ansi_string: String, graph_indent: String) -> Result<Self> {
+    fn new(
+        change_id: String,
+        ansi_string: String,
+        graph_indent: Vec<Span<'static>>,
+    ) -> Result<Self> {
         let clean_string = strip_ansi(&ansi_string);
         let re = Regex::new(r"^([MADRC])\s+(.+)$").unwrap();
 
@@ -635,7 +662,7 @@ impl FileDiff {
     fn load_all(
         global_args: &GlobalArgs,
         change_id: &str,
-        graph_indent: &str,
+        graph_indent: &[Span<'static>],
     ) -> Result<Vec<Self>> {
         let output = JjCommand::jj_diff_summary(change_id, global_args.clone()).run()?;
         let lines: Vec<&str> = output.trim().lines().collect();
@@ -645,7 +672,7 @@ impl FileDiff {
             file_diffs.push(Self::new(
                 change_id.to_string(),
                 line.to_string(),
-                graph_indent.to_string(),
+                graph_indent.to_vec(),
             )?);
         }
 
@@ -655,8 +682,8 @@ impl FileDiff {
 
 impl LogTreeNode for FileDiff {
     fn render(&self) -> Result<Text<'static>> {
-        let line = Line::from(vec![
-            Span::raw(self.graph_indent.clone()),
+        let mut spans = self.graph_indent.clone();
+        spans.extend([
             fold_symbol(self.unfolded),
             Span::raw(" "),
             Span::styled(
@@ -664,6 +691,7 @@ impl LogTreeNode for FileDiff {
                 Style::default().fg(Color::LightBlue),
             ),
         ]);
+        let line = Line::from(spans);
         Ok(Text::from(line))
     }
 
@@ -751,7 +779,7 @@ impl fmt::Display for FileDiffStatus {
 
 #[derive(Debug)]
 struct DiffHunk {
-    graph_indent: String,
+    graph_indent: Vec<Span<'static>>,
     unfolded: bool,
     diff_hunk_lines: Vec<DiffHunkLine>,
     red_start: u32,
@@ -767,7 +795,7 @@ enum SearchDirection {
 }
 
 impl DiffHunk {
-    fn new(graph_indent: String, diff_hunk_lines: Vec<DiffHunkLine>) -> Result<Self> {
+    fn new(graph_indent: Vec<Span<'static>>, diff_hunk_lines: Vec<DiffHunkLine>) -> Result<Self> {
         let (red_start, green_start) =
             Self::find_line_nums(&diff_hunk_lines, SearchDirection::Down)?;
         let (red_end, green_end) = Self::find_line_nums(&diff_hunk_lines, SearchDirection::Up)?;
@@ -853,7 +881,7 @@ impl DiffHunk {
         global_args: &GlobalArgs,
         change_id: &str,
         file: &str,
-        graph_indent: &str,
+        graph_indent: &[Span<'static>],
     ) -> Result<Vec<Self>> {
         let output = JjCommand::jj_diff_file(change_id, file, global_args.clone()).run()?;
         let output_lines: Vec<&str> = output.trim().lines().skip(1).collect();
@@ -864,7 +892,7 @@ impl DiffHunk {
 
         let mut push_diff_hunk = |diff_hunk_lines: Vec<DiffHunkLine>| -> Result<()> {
             if !diff_hunk_lines.is_empty() {
-                diff_hunks.push(Self::new(graph_indent.to_string(), diff_hunk_lines)?);
+                diff_hunks.push(Self::new(graph_indent.to_vec(), diff_hunk_lines)?);
             }
             Ok(())
         };
@@ -876,10 +904,7 @@ impl DiffHunk {
                 push_diff_hunk(diff_hunk_lines)?;
                 diff_hunk_lines = Vec::new();
             } else {
-                diff_hunk_lines.push(DiffHunkLine::new(
-                    line.to_string(),
-                    graph_indent.to_string(),
-                ));
+                diff_hunk_lines.push(DiffHunkLine::new(line.to_string(), graph_indent.to_vec()));
             }
         }
 
@@ -893,7 +918,7 @@ impl DiffHunk {
                 .diff_hunk_lines
                 .push(DiffHunkLine::new(
                     "\x1b[35m~\x1b[0m".to_string(),
-                    graph_indent.to_string(),
+                    graph_indent.to_vec(),
                 ));
         }
 
@@ -914,8 +939,8 @@ impl LogTreeNode for DiffHunk {
             self.green_end - self.green_start + 1
         };
 
-        let line = Line::from(vec![
-            Span::raw(self.graph_indent.clone()),
+        let mut spans = self.graph_indent.clone();
+        spans.extend([
             fold_symbol(self.unfolded),
             Span::raw(" "),
             Span::styled(
@@ -926,6 +951,7 @@ impl LogTreeNode for DiffHunk {
                 Style::default().fg(Color::Magenta),
             ),
         ]);
+        let line = Line::from(spans);
         Ok(Text::from(line))
     }
 
@@ -969,12 +995,12 @@ impl LogTreeNode for DiffHunk {
 #[derive(Debug)]
 struct DiffHunkLine {
     ansi_string: String,
-    graph_indent: String,
+    graph_indent: Vec<Span<'static>>,
     flat_log_idx: usize,
 }
 
 impl DiffHunkLine {
-    fn new(ansi_string: String, graph_indent: String) -> Self {
+    fn new(ansi_string: String, graph_indent: Vec<Span<'static>>) -> Self {
         Self {
             ansi_string,
             graph_indent,
@@ -986,7 +1012,8 @@ impl DiffHunkLine {
 impl LogTreeNode for DiffHunkLine {
     fn render(&self) -> Result<Text<'static>> {
         let clean_string = strip_ansi(&self.ansi_string);
-        let mut line = Line::from(vec![Span::raw(self.graph_indent.clone()), Span::raw("  ")]);
+        let mut line = Line::from(self.graph_indent.clone());
+        line.spans.push(Span::raw("  "));
         for mut span in self.ansi_string.into_text()?.lines[0].spans.clone() {
             if span.content.contains('\t') {
                 span.content = span.content.replace('\t', "    ").into();
