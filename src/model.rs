@@ -195,6 +195,9 @@ impl Model {
     fn sync_log_list(&mut self) -> Result<()> {
         (self.log_list, self.log_list_tree_positions) = self.jj_log.flatten_log()?;
         self.log_list_cache = None;
+        // Keep offset in bounds if the list shrank before the next render
+        *self.log_list_state.offset_mut() =
+            self.log_offset().min(self.log_list.len().saturating_sub(1));
         Ok(())
     }
 
@@ -1051,7 +1054,9 @@ impl Model {
         if self.log_selected() <= self.log_offset() + LOG_LIST_SCROLL_PADDING {
             self.select_next_node();
         }
-        *self.log_list_state.offset_mut() = self.log_offset() + 1;
+        // Keep offset in bounds in case another event arrives before render
+        *self.log_list_state.offset_mut() =
+            (self.log_offset() + 1).min(self.log_list.len().saturating_sub(1));
     }
 
     pub fn scroll_up_once(&mut self) {
@@ -1063,7 +1068,8 @@ impl Model {
             self.log_offset(),
             &ScrollDirection::Down,
         );
-        if self.log_selected() >= last_node_visible - 1 - LOG_LIST_SCROLL_PADDING {
+        // Saturate so short lists don't underflow below the scroll padding
+        if self.log_selected() >= last_node_visible.saturating_sub(1 + LOG_LIST_SCROLL_PADDING) {
             self.select_prev_node();
         }
         *self.log_list_state.offset_mut() = self.log_offset().saturating_sub(1);
@@ -1078,10 +1084,13 @@ impl Model {
     }
 
     fn scroll_lines(&mut self, num_lines: usize, direction: &ScrollDirection) {
-        let selected_node_dist_from_offset = self.log_selected() - self.log_offset();
+        // Saturate in case a reload moved selection above offset before the next render
+        let selected_node_dist_from_offset = self.log_selected().saturating_sub(self.log_offset());
         let mut target_offset =
             self.line_dist_to_dest_node(num_lines, self.log_offset(), direction);
-        let mut target_node = target_offset + selected_node_dist_from_offset;
+        // Clamp so preserving selection distance doesn't overshoot the end of the list
+        let mut target_node =
+            (target_offset + selected_node_dist_from_offset).min(self.log_list.len() - 1);
         match direction {
             ScrollDirection::Down => {
                 if target_offset == self.log_list.len() - 1 {
