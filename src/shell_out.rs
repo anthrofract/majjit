@@ -663,8 +663,15 @@ impl JjCommand {
         ))
     }
 
-    pub fn jj_file_show(change_id: &str, file_path: &str, global_args: GlobalArgs) -> Self {
-        let args = ["file", "show", "--revision", change_id, file_path];
+    pub fn jj_file_show(commit_id: &str, file_path: &str, global_args: GlobalArgs) -> Self {
+        let args = [
+            "file",
+            "show",
+            "--ignore-working-copy",
+            "--revision",
+            commit_id,
+            file_path,
+        ];
         Self(JjCommandSpec::new_no_color(
             &args,
             global_args,

@@ -92,12 +92,13 @@ impl JjLog {
         }
     }
 
-    pub fn get_tree_file_diff(&self, tree_pos: &TreePosition) -> Option<&FileDiff> {
-        if tree_pos.len() <= FILE_DIFF_IDX {
-            return None;
-        }
+    pub fn get_commit_and_file_diff(
+        &self,
+        tree_pos: &TreePosition,
+    ) -> Option<(&Commit, &FileDiff)> {
+        let file_idx = *tree_pos.get(FILE_DIFF_IDX)?;
         let commit = self.get_tree_commit(tree_pos)?;
-        Some(&commit.file_diffs[tree_pos[FILE_DIFF_IDX]])
+        Some((commit, &commit.file_diffs[file_idx]))
     }
 
     pub fn get_current_commit(&self) -> Option<&Commit> {

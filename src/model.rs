@@ -255,14 +255,6 @@ impl Model {
         }
     }
 
-    fn get_selected_commit_id(&self) -> Option<&str> {
-        let tree_pos = self.get_selected_tree_position();
-        match self.jj_log.get_tree_commit(&tree_pos) {
-            None => None,
-            Some(commit) => Some(&commit.commit_id),
-        }
-    }
-
     fn get_selected_workspaces(&self) -> Vec<String> {
         let tree_pos = self.get_selected_tree_position();
         let Some(commit) = self.jj_log.get_tree_commit(&tree_pos) else {
@@ -285,10 +277,8 @@ impl Model {
     }
 
     fn get_file_path(&self, tree_pos: TreePosition) -> Option<&str> {
-        match self.jj_log.get_tree_file_diff(&tree_pos) {
-            None => None,
-            Some(file_diff) => Some(&file_diff.path),
-        }
+        let (_, file_diff) = self.jj_log.get_commit_and_file_diff(&tree_pos)?;
+        Some(&file_diff.path)
     }
 
     pub fn get_saved_selection_flat_log_idxs(&self) -> (Option<usize>, Option<usize>) {
@@ -302,8 +292,8 @@ impl Model {
             .map(|commit| commit.flat_log_idx());
         let file_diff_idx = self
             .jj_log
-            .get_tree_file_diff(saved_tree_position)
-            .map(|file_diff| file_diff.flat_log_idx());
+            .get_commit_and_file_diff(saved_tree_position)
+            .map(|(_, file_diff)| file_diff.flat_log_idx());
 
         (commit_idx, file_diff_idx)
     }
@@ -1179,38 +1169,33 @@ impl Model {
     }
 
     pub fn open_file(&mut self, terminal: &mut Terminal) -> Result<()> {
-        let Some(file_path) = self.get_selected_file_path().map(|s| s.to_string()) else {
+        let tree_pos = self.get_selected_tree_position();
+        let Some((commit, file_diff)) = self.jj_log.get_commit_and_file_diff(&tree_pos) else {
             return self.invalid_selection();
         };
+        let file_path = &file_diff.path;
 
-        if self.is_selected_working_copy() {
+        if commit.current_working_copy {
             let full_path = format!("{}/{}", self.global_args.repository, file_path);
             open_file_in_editor(terminal, &full_path)?;
             self.info_list = Some(Text::from(format!("Opened {file_path}")));
             return Ok(());
         }
 
-        let Some(change_id) = self.get_selected_change_id().map(|s| s.to_string()) else {
-            return self.invalid_selection();
-        };
-        let Some(commit_id) = self.get_selected_commit_id() else {
-            return self.invalid_selection();
-        };
-
-        let cmd = JjCommand::jj_file_show(&change_id, &file_path, self.global_args.clone());
-        let contents = cmd.run()?;
+        let change_id = &commit.change_id;
+        let commit_id = &commit.commit_id;
+        let contents =
+            JjCommand::jj_file_show(commit_id, file_path, self.global_args.clone()).run()?;
 
         let temp_dir = tempfile::Builder::new()
             .prefix(&format!("majjit-{change_id}-{commit_id}-"))
             .tempdir()?;
-        let target_path = temp_dir.path().join(&file_path);
+        let target_path = temp_dir.path().join(file_path);
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&target_path, contents)?;
-        let target_path_str = target_path.to_string_lossy().to_string();
-
-        open_file_in_editor(terminal, &target_path_str)?;
+        open_file_in_editor(terminal, &target_path.to_string_lossy())?;
         self.info_list = Some(Text::from(format!(
             "Opened {file_path} @ {change_id} (read-only copy)"
         )));
