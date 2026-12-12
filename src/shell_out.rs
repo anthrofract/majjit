@@ -397,7 +397,7 @@ impl JjCommand {
         let template = format!(
             r#"stringify(concat(
                 "{m}", change_id.shortest(8), if(divergent, "/" ++ change_offset),
-                "{m}", commit_id.shortest(8),
+                "{m}", commit_id,
                 "{m}", if(current_working_copy, "Y", "N"),
                 "{m}", if(conflict, "Y", "N"),
                 "{m}", if(empty, "Y", "N"),
@@ -464,24 +464,24 @@ impl JjCommand {
         ))
     }
 
-    pub fn jj_diff_summary(change_id: &str, global_args: GlobalArgs) -> Self {
+    pub fn jj_diff_summary(commit_id: &str, global_args: GlobalArgs) -> Self {
         let args = [
             "diff",
             "--ignore-working-copy",
             "--summary",
             "--revisions",
-            change_id,
+            commit_id,
         ];
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stdout))
     }
 
-    pub fn jj_diff_stat(change_id: &str, global_args: GlobalArgs) -> Self {
+    pub fn jj_diff_stat(commit_id: &str, global_args: GlobalArgs) -> Self {
         let args = [
             "diff",
             "--ignore-working-copy",
             "--stat",
             "--revisions",
-            change_id,
+            commit_id,
         ];
         Self(JjCommandSpec::new_no_color(
             &args,
@@ -490,13 +490,13 @@ impl JjCommand {
         ))
     }
 
-    pub fn jj_diff_file(change_id: &str, file: &str, global_args: GlobalArgs) -> Self {
+    pub fn jj_diff_file(commit_id: &str, file: &str, global_args: GlobalArgs) -> Self {
         let args = [
             "diff",
             "--ignore-working-copy",
             "--color-words",
             "--revisions",
-            change_id,
+            commit_id,
             file,
         ];
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stdout))

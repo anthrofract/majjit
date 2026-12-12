@@ -1193,7 +1193,7 @@ impl Model {
         let Some(change_id) = self.get_selected_change_id().map(|s| s.to_string()) else {
             return self.invalid_selection();
         };
-        let Some(commit_id) = self.get_selected_commit_id().map(|s| s.to_string()) else {
+        let Some(commit_id) = self.get_selected_commit_id() else {
             return self.invalid_selection();
         };
 

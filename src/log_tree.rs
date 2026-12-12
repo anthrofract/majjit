@@ -243,12 +243,12 @@ struct DiffStat {
 }
 
 impl DiffStat {
-    fn load(global_args: &GlobalArgs, change_id: &str) -> Result<Self> {
+    fn load(global_args: &GlobalArgs, commit_id: &str) -> Result<Self> {
         let diff_stat_re = Regex::new(
             r"^(?<files>\d+) files? changed, (?<added>\d+) insertions?\(\+\), (?<deleted>\d+) deletions?\(-\)$",
         )?;
 
-        let output = JjCommand::jj_diff_stat(change_id, global_args.clone()).run()?;
+        let output = JjCommand::jj_diff_stat(commit_id, global_args.clone()).run()?;
         let line = output
             .trim_end()
             .lines()
@@ -530,11 +530,11 @@ impl LogTreeNode for Commit {
         }
 
         if !self.loaded {
-            let file_diffs = FileDiff::load_all(global_args, &self.change_id, &self.graph_indent)?;
+            let file_diffs = FileDiff::load_all(global_args, &self.commit_id, &self.graph_indent)?;
             let diff_stat = if self.empty {
                 None
             } else {
-                Some(DiffStat::load(global_args, &self.change_id)?)
+                Some(DiffStat::load(global_args, &self.commit_id)?)
             };
             self.file_diffs = file_diffs;
             self.diff_stat = diff_stat;
@@ -588,7 +588,7 @@ impl LogTreeNode for InfoText {
 
 #[derive(Debug)]
 pub struct FileDiff {
-    change_id: String,
+    commit_id: String,
     pub path: String,
     description: String,
     status: FileDiffStatus,
@@ -601,7 +601,7 @@ pub struct FileDiff {
 
 impl FileDiff {
     fn new(
-        change_id: String,
+        commit_id: String,
         ansi_string: String,
         graph_indent: Vec<Span<'static>>,
     ) -> Result<Self> {
@@ -647,7 +647,7 @@ impl FileDiff {
         };
 
         Ok(Self {
-            change_id,
+            commit_id,
             path,
             description,
             status,
@@ -661,16 +661,16 @@ impl FileDiff {
 
     fn load_all(
         global_args: &GlobalArgs,
-        change_id: &str,
+        commit_id: &str,
         graph_indent: &[Span<'static>],
     ) -> Result<Vec<Self>> {
-        let output = JjCommand::jj_diff_summary(change_id, global_args.clone()).run()?;
+        let output = JjCommand::jj_diff_summary(commit_id, global_args.clone()).run()?;
         let lines: Vec<&str> = output.trim().lines().collect();
 
         let mut file_diffs = Vec::new();
         for line in lines {
             file_diffs.push(Self::new(
-                change_id.to_string(),
+                commit_id.to_string(),
                 line.to_string(),
                 graph_indent.to_vec(),
             )?);
@@ -731,7 +731,7 @@ impl LogTreeNode for FileDiff {
 
         if !self.loaded {
             let diff_hunks =
-                DiffHunk::load_all(global_args, &self.change_id, &self.path, &self.graph_indent)?;
+                DiffHunk::load_all(global_args, &self.commit_id, &self.path, &self.graph_indent)?;
             self.diff_hunks = diff_hunks;
             self.loaded = true;
         }
@@ -879,11 +879,11 @@ impl DiffHunk {
 
     fn load_all(
         global_args: &GlobalArgs,
-        change_id: &str,
+        commit_id: &str,
         file: &str,
         graph_indent: &[Span<'static>],
     ) -> Result<Vec<Self>> {
-        let output = JjCommand::jj_diff_file(change_id, file, global_args.clone()).run()?;
+        let output = JjCommand::jj_diff_file(commit_id, file, global_args.clone()).run()?;
         let output_lines: Vec<&str> = output.trim().lines().skip(1).collect();
 
         let separator_regex = Regex::new(r"^\s*\.\.\.\s*$")?;
