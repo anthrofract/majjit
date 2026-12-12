@@ -57,7 +57,7 @@ pub struct FuzzyFinderState {
     pub selected: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FuzzyCandidate {
     pub display: String,
     target: Option<String>,
@@ -412,19 +412,6 @@ impl Model {
         Ok(remotes)
     }
 
-    fn get_revision_targets(&self) -> Result<Vec<String>> {
-        let cmd = JjCommand::jj_log_targets(&self.revset, self.global_args.clone());
-        let output = cmd.run()?;
-        let mut targets: Vec<String> = output
-            .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        targets.sort();
-        targets.dedup();
-        Ok(targets)
-    }
-
     fn get_file_list(&self) -> Result<Vec<String>> {
         let cmd = JjCommand::jj_file_list(self.global_args.clone());
         let output = cmd.run()?;
@@ -466,35 +453,15 @@ impl Model {
             let crate::log_tree::CommitOrText::Commit(commit) = item else {
                 continue;
             };
-            let target = if with_log_idx_targets {
-                Some(commit.flat_log_idx().to_string())
-            } else {
-                None
-            };
-
-            candidates.push(FuzzyCandidate {
-                display: commit.change_id.clone(),
-                target: target.clone(),
-            });
-            candidates.push(FuzzyCandidate {
-                display: commit.commit_id.clone(),
-                target: target.clone(),
-            });
-            for bookmark in &commit.bookmarks {
+            let target = with_log_idx_targets.then(|| commit.flat_log_idx().to_string());
+            for display in [&commit.change_id, &commit.commit_id]
+                .into_iter()
+                .chain(&commit.bookmarks)
+                .chain(&commit.tags)
+                .chain(&commit.workspaces)
+            {
                 candidates.push(FuzzyCandidate {
-                    display: bookmark.clone(),
-                    target: target.clone(),
-                });
-            }
-            for tag in &commit.tags {
-                candidates.push(FuzzyCandidate {
-                    display: tag.clone(),
-                    target: target.clone(),
-                });
-            }
-            for workspace in &commit.workspaces {
-                candidates.push(FuzzyCandidate {
-                    display: workspace.clone(),
+                    display: display.clone(),
                     target: target.clone(),
                 });
             }
@@ -754,6 +721,7 @@ impl Model {
         }
 
         candidates.sort_by(|a, b| b.display.cmp(&a.display));
+        candidates.dedup();
 
         let mut textarea = TextArea::new(vec![String::new()]);
         textarea.move_cursor(CursorMove::End);
@@ -1543,11 +1511,7 @@ impl Model {
     }
 
     pub fn jj_edit_target(&mut self) -> Result<()> {
-        let targets = self.get_revision_targets()?;
-        let candidates = targets
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
+        let candidates = self.log_revset_candidates(false);
         self.start_fuzzy_input("Edit", candidates, Self::apply_edit_target_from_input);
         Ok(())
     }
@@ -1791,11 +1755,7 @@ impl Model {
     }
 
     pub fn jj_new_at_target(&mut self) -> Result<()> {
-        let targets = self.get_revision_targets()?;
-        let candidates = targets
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
+        let candidates = self.log_revset_candidates(false);
         self.start_fuzzy_input("New after", candidates, Self::apply_new_from_input);
         Ok(())
     }

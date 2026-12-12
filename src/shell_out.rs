@@ -403,7 +403,10 @@ impl JjCommand {
                 "{m}", if(empty, "Y", "N"),
                 "{m}", if(root, "Y", "N"),
                 "{m}", working_copies,
-                "{m}", local_bookmarks.map(|b| b.name()).join(" "),
+                "{m}", separate(" ",
+                    local_bookmarks.map(|b| b.name()).join(" "),
+                    remote_bookmarks.filter(|b| b.remote() != "git").map(|b| b.name() ++ "@" ++ b.remote()).join(" "),
+                ),
                 "{m}", tags.map(|t| t.name()).join(" "),
                 "{m}", coalesce(author.email(), ""),
                 "{m}", author.timestamp().local().format("%Y-%m-%d %H:%M:%S"),
@@ -442,23 +445,6 @@ impl JjCommand {
                 "--template",
                 "id",
             ],
-            global_args,
-            ReturnOutput::Stdout,
-        ))
-    }
-
-    pub fn jj_log_targets(revset: &str, global_args: GlobalArgs) -> Self {
-        let template = concat!(
-            r#"change_id.shortest(8) ++ "\n""#,
-            r#" ++ commit_id.shortest(8) ++ "\n""#,
-            r#" ++ local_bookmarks.map(|b| b.name()).join("\n") ++ "\n""#,
-            r#" ++ remote_bookmarks.filter(|b| b.remote() != "git").map(|b| b.name() ++ "@" ++ b.remote()).join("\n") ++ "\n""#,
-            r#" ++ tags.map(|t| t.name()).join("\n") ++ "\n""#,
-            r#" ++ working_copies ++ "\n""#,
-        );
-        let args = vec!["log", "--no-graph", "--revisions", revset, "-T", template];
-        Self(JjCommandSpec::new_no_color(
-            &args,
             global_args,
             ReturnOutput::Stdout,
         ))
