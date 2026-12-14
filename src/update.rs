@@ -5,9 +5,11 @@ use crate::{
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
-use std::time::Duration;
+use ratatui::layout::Position;
+use std::time::{Duration, Instant};
 
 const EVENT_POLL_DURATION: Duration = Duration::from_millis(200);
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Message {
@@ -492,6 +494,7 @@ fn handle_mouse(mouse: event::MouseEvent) -> Option<Message> {
 }
 
 fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()> {
+    let previous_click = model.last_left_click.take();
     let result = match msg {
         // General
         Message::Clear => {
@@ -562,8 +565,19 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
 
         // Mouse
         Message::LeftMouseClick { row, column } => {
-            model.handle_mouse_click(row, column);
-            Ok(())
+            let position = Position::new(column, row);
+            let now = Instant::now();
+            if let Some((last_position, last_time)) = previous_click
+                && position == last_position
+                && now.duration_since(last_time) <= DOUBLE_CLICK_INTERVAL
+            {
+                // The first click already selected the node and may have scrolled the list
+                model.toggle_current_fold()
+            } else {
+                model.last_left_click = Some((position, now));
+                model.handle_mouse_click(row, column);
+                Ok(())
+            }
         }
         Message::RightMouseClick { row, column } => {
             model.handle_mouse_click(row, column);

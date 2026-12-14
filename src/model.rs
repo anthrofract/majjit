@@ -19,12 +19,13 @@ use ansi_to_tui::IntoText;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
-    layout::Rect,
+    layout::{Position, Rect},
     style::Style,
     text::{Line, Text},
     widgets::{List, ListState},
 };
 use ratatui_textarea::{CursorMove, TextArea};
+use std::time::Instant;
 use terminal_colorsaurus::ColorPalette;
 
 pub const DEFAULT_REVSET: &str =
@@ -105,6 +106,7 @@ pub struct Model {
     pub log_list_state: ListState,
     log_list_tree_positions: Vec<TreePosition>,
     pub log_list_layout: Rect,
+    pub last_left_click: Option<(Position, Instant)>,
     pub fuzzy_viewport_height: usize,
     pub info_list: Option<Text<'static>>,
     pub text_input: Option<TextInputSession>,
@@ -138,6 +140,7 @@ impl Model {
             log_list_state: ListState::default(),
             log_list_tree_positions: Vec::new(),
             log_list_layout: Rect::ZERO,
+            last_left_click: None,
             fuzzy_viewport_height: 0,
             info_list: None,
             text_input: None,

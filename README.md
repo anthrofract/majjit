@@ -26,7 +26,7 @@ Once you run the program you can press `?` to show the help info. Most of the co
 - Multi-key command sequences with transient-menu style help popups. For example type `gpa` to run `jj git push --all`, or `gpt` to run `jj git push --tracked`, or `ss` to squash the selected revision into its parent.
 - Output from jj commands is displayed in the bottom panel.
 - Fuzzy matching for various features like selecting changes or bookmarks.
-- Mouse support: left click to select, right click to toggle folding, and scroll wheel to scroll.
+- Mouse support: left-click to select, double-click or right-click to toggle folding, and scroll wheel to scroll.
 - Live refreshing after jj operations, including ones run outside majjit. To also refresh on file changes, turn on jj's [watchman snapshot trigger](https://docs.jj-vcs.dev/latest/config/#watchman).
 
 ## Supported jj commands
