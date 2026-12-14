@@ -952,15 +952,11 @@ impl Model {
             .and_then(|commit| commit.description_first_line.as_deref())
             .unwrap_or("")
             .to_string();
-        self.start_text_input(
-            "Describe",
-            &initial_description,
-            Self::apply_describe_from_input,
-        );
+        self.start_text_input("Describe", &initial_description, Self::set_description);
         Ok(())
     }
 
-    fn apply_describe_from_input(&mut self, message: String) -> Result<()> {
+    pub fn set_description(&mut self, message: String) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };

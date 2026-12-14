@@ -40,6 +40,7 @@ pub enum Message {
     Commit,
     Describe,
     DescribeInline,
+    ClearDescription,
     Duplicate {
         destination_type: DuplicateDestinationType,
         destination: DuplicateDestination,
@@ -598,6 +599,7 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
         Message::Custom => model.jj_custom(),
         Message::Describe => model.jj_describe(),
         Message::DescribeInline => model.start_describe_input(),
+        Message::ClearDescription => model.set_description(String::new()),
         Message::Duplicate {
             destination_type,
             destination,

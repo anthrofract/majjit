@@ -387,6 +387,12 @@ impl CommandTree {
                 CommandTreeNode::new_action(Message::Describe),
             ),
             (
+                "Describe",
+                "Clear description",
+                vec![KeyCode::Char('d'), KeyCode::Char('c')],
+                CommandTreeNode::new_action(Message::ClearDescription),
+            ),
+            (
                 "Commands",
                 "Duplicate",
                 vec![KeyCode::Char('D')],
