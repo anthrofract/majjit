@@ -1,13 +1,13 @@
 use crate::model::GlobalArgs;
 use crate::shell_out::JjCommand;
 use ansi_to_tui::IntoText;
-use anyhow::{Error, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span, Text},
 };
 use regex::Regex;
-use std::{collections::HashSet, fmt};
+use std::collections::HashSet;
 
 #[derive(Debug)]
 pub struct JjLog {
@@ -307,55 +307,26 @@ impl CommitOrText {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DiffStat {
-    files_changed: u64,
     lines_added: u64,
     lines_deleted: u64,
 }
 
 impl DiffStat {
-    fn load(global_args: &GlobalArgs, commit_id: &str) -> Result<Self> {
-        let diff_stat_re = Regex::new(
-            r"^(?<files>\d+) files? changed, (?<added>\d+) insertions?\(\+\), (?<deleted>\d+) deletions?\(-\)$",
-        )?;
-
-        let output = JjCommand::jj_diff_stat(commit_id, global_args.clone()).run()?;
-        let line = output
-            .trim_end()
-            .lines()
-            .next_back()
-            .ok_or_else(|| anyhow!("Diff stat output is empty"))?;
-        let captures = diff_stat_re
-            .captures(line)
-            .ok_or_else(|| anyhow!("Cannot parse diff stat output: {line:?}"))?;
-        Ok(Self {
-            files_changed: captures["files"].parse()?,
-            lines_added: captures["added"].parse()?,
-            lines_deleted: captures["deleted"].parse()?,
-        })
-    }
-
-    fn render(&self, graph_indent: &[Span<'static>]) -> Line<'static> {
-        let mut spans = graph_indent.to_vec();
-        spans.extend([
-            Span::raw("  "),
-            Span::styled(
-                format!("~{}", self.files_changed),
-                Style::default().fg(Color::White),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("+{}", self.lines_added),
+    fn append_to(&self, spans: &mut Vec<Span<'static>>, show_zeros: bool) {
+        if show_zeros || self.lines_added != 0 {
+            spans.push(Span::styled(
+                format!(" +{}", self.lines_added),
                 Style::default().fg(Color::Green),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("-{}", self.lines_deleted),
+            ));
+        }
+        if show_zeros || self.lines_deleted != 0 {
+            spans.push(Span::styled(
+                format!(" -{}", self.lines_deleted),
                 Style::default().fg(Color::Red),
-            ),
-        ]);
-        Line::from(spans)
+            ));
+        }
     }
 }
 
@@ -369,7 +340,6 @@ pub struct Commit {
     pub tags: Vec<String>,
     pub description_first_line: Option<String>,
     _has_conflict: bool,
-    empty: bool,
     _is_root: bool,
     _email: String,
     _timestamp: String,
@@ -385,7 +355,7 @@ pub struct Commit {
     graph_indent: Vec<Span<'static>>,
     unfolded: bool,
     loaded: bool,
-    diff_stat: Option<DiffStat>,
+    diff_stat: DiffStat,
     file_diffs: Vec<FileDiff>,
     flat_log_idx: usize,
 }
@@ -428,7 +398,6 @@ impl Commit {
             commit_id,
             current_working_copy: current_working_copy == "Y",
             _has_conflict: has_conflict == "Y",
-            empty: empty == "Y",
             _is_root: is_root == "Y",
             description_first_line: Some(description).filter(|s| !s.is_empty()),
             _email: email,
@@ -442,8 +411,8 @@ impl Commit {
             line2_ansi,
             graph_indent,
             unfolded: false,
-            loaded: false,
-            diff_stat: None,
+            loaded: empty == "Y",
+            diff_stat: DiffStat::default(),
             file_diffs: Vec::new(),
             flat_log_idx: 0,
         })
@@ -556,10 +525,14 @@ impl LogTreeNode for Commit {
             line2.extend(self.line2_ansi.into_text()?.lines[0].spans.clone());
             lines.push(line2);
         };
-        if self.unfolded
-            && let Some(diff_stat) = &self.diff_stat
-        {
-            lines.push(diff_stat.render(&self.graph_indent));
+        if self.unfolded && !self.file_diffs.is_empty() {
+            let mut spans = self.graph_indent.clone();
+            spans.push(Span::styled(
+                format!("  ~{}", self.file_diffs.len()),
+                Style::default().fg(Color::White),
+            ));
+            self.diff_stat.append_to(&mut spans, true);
+            lines.push(Line::from(spans));
         }
         Ok(Text::from(lines))
     }
@@ -602,14 +575,8 @@ impl LogTreeNode for Commit {
         }
 
         if !self.loaded {
-            let file_diffs = FileDiff::load_all(global_args, &self.commit_id, &self.graph_indent)?;
-            let diff_stat = if self.empty {
-                None
-            } else {
-                Some(DiffStat::load(global_args, &self.commit_id)?)
-            };
-            self.file_diffs = file_diffs;
-            self.diff_stat = diff_stat;
+            (self.file_diffs, self.diff_stat) =
+                FileDiff::load_all(global_args, &self.commit_id, &self.graph_indent)?;
             self.loaded = true;
         }
 
@@ -663,7 +630,7 @@ pub struct FileDiff {
     commit_id: String,
     pub path: String,
     description: String,
-    status: FileDiffStatus,
+    diff_stat: DiffStat,
     graph_indent: Vec<Span<'static>>,
     unfolded: bool,
     loaded: bool,
@@ -673,57 +640,27 @@ pub struct FileDiff {
 
 impl FileDiff {
     fn new(
-        commit_id: String,
-        ansi_string: String,
-        graph_indent: Vec<Span<'static>>,
+        commit_id: &str,
+        status: &str,
+        path: &str,
+        display_path: &str,
+        diff_stat: DiffStat,
+        graph_indent: &[Span<'static>],
     ) -> Result<Self> {
-        let clean_string = strip_ansi(&ansi_string);
-        let re = Regex::new(r"^([MADRC])\s+(.+)$").unwrap();
-
-        let captures = re
-            .captures(&clean_string)
-            .ok_or_else(|| anyhow!("Cannot parse file diff string: {clean_string}"))?;
-        let status = captures
-            .get(1)
-            .ok_or_else(|| anyhow!("Cannot parse file diff status"))?
-            .as_str()
-            .parse::<FileDiffStatus>()?;
-        let description: String = captures
-            .get(2)
-            .ok_or_else(|| anyhow!("Cannot parse file diff path"))?
-            .as_str()
-            .into();
-
-        let path = match status {
-            FileDiffStatus::Renamed | FileDiffStatus::Copied => {
-                let rename_regex = Regex::new(r"^(.*)\{(.+?)\s*=>\s*(.+?)\}(.*)$").unwrap();
-                let captures = rename_regex.captures(&description).ok_or_else(|| {
-                    anyhow!("Cannot parse file diff rename/copied paths: {description}")
-                })?;
-                let path_prefix = captures
-                    .get(1)
-                    .ok_or_else(|| anyhow!("Cannot parse file diff rename/copied path prefix"))?
-                    .as_str();
-                let path_new_end = captures
-                    .get(3)
-                    .ok_or_else(|| anyhow!("Cannot parse file diff rename/copied path new end"))?
-                    .as_str();
-                let path_suffix = captures
-                    .get(4)
-                    .ok_or_else(|| anyhow!("Cannot parse file diff rename/copied path suffix"))?
-                    .as_str();
-
-                format!("{path_prefix}{path_new_end}{path_suffix}")
-            }
-            _ => description.clone(),
+        let status = match status {
+            "M" => "modified",
+            "A" => "new file",
+            "D" => "deleted",
+            "R" => "renamed",
+            "C" => "copied",
+            _ => bail!("Unknown file diff status: {status}"),
         };
-
         Ok(Self {
-            commit_id,
-            path,
-            description,
-            status,
-            graph_indent,
+            commit_id: commit_id.to_string(),
+            path: path.to_string(),
+            description: format!("{status:8} {display_path}"),
+            diff_stat,
+            graph_indent: graph_indent.to_vec(),
             unfolded: false,
             loaded: false,
             diff_hunks: Vec::new(),
@@ -735,20 +672,33 @@ impl FileDiff {
         global_args: &GlobalArgs,
         commit_id: &str,
         graph_indent: &[Span<'static>],
-    ) -> Result<Vec<Self>> {
-        let output = JjCommand::jj_diff_summary(commit_id, global_args.clone()).run()?;
-        let lines: Vec<&str> = output.trim().lines().collect();
-
+    ) -> Result<(Vec<Self>, DiffStat)> {
+        let output = JjCommand::jj_diff_stat(commit_id, global_args.clone()).run()?;
+        let mut fields = output.split_terminator('\0');
         let mut file_diffs = Vec::new();
-        for line in lines {
+        let mut total = DiffStat::default();
+        while let Some(status) = fields.next() {
+            let (Some(path), Some(display_path), Some(added), Some(deleted)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                bail!("Incomplete file diff stats for {commit_id}");
+            };
+            let diff_stat = DiffStat {
+                lines_added: added.parse()?,
+                lines_deleted: deleted.parse()?,
+            };
+            total.lines_added += diff_stat.lines_added;
+            total.lines_deleted += diff_stat.lines_deleted;
             file_diffs.push(Self::new(
-                commit_id.to_string(),
-                line.to_string(),
-                graph_indent.to_vec(),
+                commit_id,
+                status,
+                path,
+                display_path,
+                diff_stat,
+                graph_indent,
             )?);
         }
-
-        Ok(file_diffs)
+        Ok((file_diffs, total))
     }
 }
 
@@ -759,10 +709,11 @@ impl LogTreeNode for FileDiff {
             fold_symbol(self.unfolded),
             Span::raw(" "),
             Span::styled(
-                format!("{} {}", self.status, self.description),
+                self.description.clone(),
                 Style::default().fg(Color::LightBlue),
             ),
         ]);
+        self.diff_stat.append_to(&mut spans, false);
         let line = Line::from(spans);
         Ok(Text::from(line))
     }
@@ -809,43 +760,6 @@ impl LogTreeNode for FileDiff {
         }
 
         Ok(())
-    }
-}
-
-#[derive(Debug)]
-enum FileDiffStatus {
-    Modified,
-    Added,
-    Deleted,
-    Renamed,
-    Copied,
-}
-
-impl std::str::FromStr for FileDiffStatus {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "M" => Ok(FileDiffStatus::Modified),
-            "A" => Ok(FileDiffStatus::Added),
-            "D" => Ok(FileDiffStatus::Deleted),
-            "R" => Ok(FileDiffStatus::Renamed),
-            "C" => Ok(FileDiffStatus::Copied),
-            _ => Err(anyhow!("Unknown file diff status: {}", s)),
-        }
-    }
-}
-
-impl fmt::Display for FileDiffStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let word = match self {
-            FileDiffStatus::Modified => "modified",
-            FileDiffStatus::Added => "new file",
-            FileDiffStatus::Deleted => "deleted ",
-            FileDiffStatus::Renamed => "renamed ",
-            FileDiffStatus::Copied => "copied  ",
-        };
-        write!(f, "{word}")
     }
 }
 

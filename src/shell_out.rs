@@ -450,22 +450,17 @@ impl JjCommand {
         ))
     }
 
-    pub fn jj_diff_summary(commit_id: &str, global_args: GlobalArgs) -> Self {
-        let args = [
-            "diff",
-            "--ignore-working-copy",
-            "--summary",
-            "--revisions",
-            commit_id,
-        ];
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stdout))
-    }
-
     pub fn jj_diff_stat(commit_id: &str, global_args: GlobalArgs) -> Self {
+        let template = r#"diff.stat().files().map(|f| concat(
+            f.status_char(), "\0", f.path(), "\0", f.display_diff_path(), "\0",
+            f.lines_added(), "\0", f.lines_removed(), "\0"
+        )).join("")"#;
         let args = [
-            "diff",
+            "log",
             "--ignore-working-copy",
-            "--stat",
+            "--no-graph",
+            "--template",
+            template,
             "--revisions",
             commit_id,
         ];
