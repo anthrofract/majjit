@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span, Text},
 };
 use regex::Regex;
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 #[derive(Debug)]
 pub struct JjLog {
@@ -22,7 +22,9 @@ impl JjLog {
     }
 
     pub fn load_log_tree(&mut self, global_args: &GlobalArgs, revset: &str) -> Result<()> {
-        self.log_tree = CommitOrText::load_all(global_args, revset)?;
+        let mut tree = CommitOrText::load_all(global_args, revset)?;
+        FoldSnapshot::capture(&self.log_tree).restore(&mut tree, global_args)?;
+        self.log_tree = tree;
         Ok(())
     }
 
@@ -154,6 +156,75 @@ impl JjLog {
         let node = self.get_tree_node(&tree_pos)?;
         node.toggle_fold(global_args)?;
         Ok(node.flat_log_idx())
+    }
+}
+
+#[derive(Default)]
+struct FoldSnapshot<'a> {
+    folded_working_copy: Option<&'a str>,
+    expanded_changes: HashSet<&'a str>,
+    expanded_files: HashSet<(&'a str, &'a str)>,
+    collapsed_hunks: HashSet<(&'a str, &'a str, usize)>,
+}
+
+impl<'a> FoldSnapshot<'a> {
+    fn capture(tree: &'a [CommitOrText]) -> Self {
+        let mut folds = Self::default();
+        for item in tree {
+            let CommitOrText::Commit(commit) = item else {
+                continue;
+            };
+            let id = commit.change_id.as_str();
+            if commit.is_folded() {
+                if commit.current_working_copy {
+                    folds.folded_working_copy = Some(id);
+                }
+                continue;
+            }
+            folds.expanded_changes.insert(id);
+            for file in &commit.file_diffs {
+                if file.is_folded() {
+                    continue;
+                }
+                folds.expanded_files.insert((id, &file.path));
+                for (index, hunk) in file.diff_hunks.iter().enumerate() {
+                    if hunk.is_folded() {
+                        folds
+                            .collapsed_hunks
+                            .insert((&commit.commit_id, &file.path, index));
+                    }
+                }
+            }
+        }
+        folds
+    }
+
+    fn restore(&self, tree: &mut [CommitOrText], global_args: &GlobalArgs) -> Result<()> {
+        for item in tree {
+            let CommitOrText::Commit(commit) = item else {
+                continue;
+            };
+            let id = commit.change_id.as_str();
+            let new_working_copy =
+                commit.current_working_copy && self.folded_working_copy != Some(id);
+            if !new_working_copy && !self.expanded_changes.contains(id) {
+                continue;
+            }
+
+            commit.toggle_fold(global_args)?;
+            for file in &mut commit.file_diffs {
+                let key = (commit.change_id.as_str(), file.path.as_str());
+                if !self.expanded_files.contains(&key) {
+                    continue;
+                }
+                file.toggle_fold(global_args)?;
+                for (index, hunk) in file.diff_hunks.iter_mut().enumerate() {
+                    let key = (commit.commit_id.as_str(), file.path.as_str(), index);
+                    hunk.unfolded = !self.collapsed_hunks.contains(&key);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

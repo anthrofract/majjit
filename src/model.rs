@@ -162,8 +162,6 @@ impl Model {
     }
 
     fn reset_log_list_selection(&mut self) -> Result<()> {
-        // Start with @ selected and unfolded
-        self.jj_log.unfold_current_commit(&self.global_args)?;
         self.sync_log_list()?;
         let list_idx = self
             .jj_log
@@ -446,6 +444,7 @@ impl Model {
 
     pub fn reset_log_view(&mut self) -> Result<()> {
         self.jj_log.reset_folds();
+        self.jj_log.unfold_current_commit(&self.global_args)?;
         self.reset_log_list_selection()
     }
 
