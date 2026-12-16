@@ -17,9 +17,9 @@ fn dispatch(session: &mut Session, command: Command) -> Result<()> {
     session.dispatch(command, |_| bail!("unexpected file open"))
 }
 
-fn assert_screen(session: Session, expected: &[&str]) -> Result<Terminal<TestBackend>> {
+fn assert_screen(mut session: Session, expected: &[&str]) -> Result<Terminal<TestBackend>> {
     let mut terminal = Terminal::new(TestBackend::new(48, expected.len() as u16))?;
-    let mut tui = Tui::new(session, None)?;
+    let mut tui = Tui::new(&mut session, None)?;
     terminal.draw(|frame| view(&mut tui, frame))?;
     let buffer = terminal.backend().buffer();
     let rows: Vec<_> = buffer
@@ -52,7 +52,7 @@ fn command_feedback_separates_finished_commands_from_each_other_but_not_the_runn
     })?;
     assert_eq!(
         text.to_string(),
-        "The working copy is stale\n\n❯ jj workspace update-stale\n\nUpdated working copy\n❯ jj status\n\nRunning..."
+        "The working copy is stale\n\n❯ jj workspace update-stale\n\nUpdated working copy\n❯ jj status\n"
     );
     assert_eq!(text.lines[2].spans[0].style.fg, Some(Color::Yellow));
     assert_eq!(text.lines[4].spans[0].style.fg, Some(Color::Green));
@@ -62,22 +62,33 @@ fn command_feedback_separates_finished_commands_from_each_other_but_not_the_runn
 
 #[test]
 fn queued_command_shows_running_then_its_output() -> Result<()> {
-    let mut tui = Tui::new(fixture()?, None)?;
-    dispatch(&mut tui.session, Command::Status)?;
-    tui.sync(false)?;
-    assert_eq!(
-        tui.info_list().unwrap().to_string(),
-        "❯ jj status\n\nRunning..."
-    );
+    let mut session = fixture()?;
+    dispatch(&mut session, Command::Status)?;
+    let mut tui = Tui::new(&mut session, None)?;
+    let mut terminal = Terminal::new(TestBackend::new(48, 12))?;
+    for status in ["⠋", "⠙"] {
+        terminal.draw(|frame| view(&mut tui, frame))?;
+        let screen = terminal.backend().buffer();
+        let row: String = screen
+            .content
+            .chunks(48)
+            .nth(10)
+            .unwrap()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(row.trim_end(), status);
+    }
 
-    tui.session.process_jj_command_queue(|_| {
+    session.process_jj_command_queue(|_| {
         Ok(Output {
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: b"\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".to_vec(),
         })
     })?;
-    tui.sync(false)?;
+    tui.sync(&mut session, false)?;
+    assert!(!tui.running);
     let info = tui.info_list().unwrap();
     assert_eq!(info.to_string(), "❯ jj status\n\nWorkspace is clean");
     assert!(
@@ -95,7 +106,7 @@ fn filtered_target_selects_the_matching_change_not_the_filtered_row() -> Result<
     dispatch(&mut model, Command::SelectInRevset)?;
     let prompt = model.prompt().unwrap();
     let mut input = TextInput::new(prompt);
-    input.paste(prompt, "00000000");
+    input.paste("00000000");
     model.submit_prompt(input.answer())?;
     assert_eq!(model.get_selected_change_id(), Some("zzzzzzzz"));
     Ok(())

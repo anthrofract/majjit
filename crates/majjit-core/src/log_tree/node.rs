@@ -75,6 +75,14 @@ impl NodeId {
         }
     }
 
+    pub fn is_saved(&self, saved: Option<&Self>) -> bool {
+        saved.is_some_and(|saved| {
+            self.commit_id() == saved.commit_id()
+                && (self.kind() == NodeKind::Commit
+                    || (self.kind() == NodeKind::File && self.file_path() == saved.file_path()))
+        })
+    }
+
     pub fn depth(&self) -> usize {
         match self.child {
             Child::Root => 0,

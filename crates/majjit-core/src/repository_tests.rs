@@ -1,10 +1,10 @@
 use crate::{
-    CommandOutput, FileToOpen, Info, JjEffect, NodeKind, Session,
+    CommandOutput, FileToOpen, Info, JjEffect, NodeKind, Request, Session, Worker,
     command::{Command, RestoreMode, SetRevsetMode, ViewMode},
     prompt::{Answer, PromptKind},
 };
-use anyhow::{Result, bail, ensure};
-use std::{env, fs, path::Path, process::Command as Process};
+use anyhow::{Result, anyhow, bail, ensure};
+use std::{env, fs, path::Path, process::Command as Process, sync::mpsc, thread, time::Duration};
 
 // Start outside the workspace with a private jj config for each test
 pub(crate) fn isolate(command: &mut Process, repo: &Path) {
@@ -48,6 +48,69 @@ fn dispatch(session: &mut Session, command: Command) -> Result<()> {
 
 fn step(session: &mut Session) -> Result<()> {
     session.process_jj_command_queue(|effect| bail!("Unexpected frontend effect: {effect:?}"))
+}
+
+fn wait(worker: &Worker) -> Result<Box<Session>> {
+    worker
+        .wait_timeout(Duration::from_secs(5))?
+        .ok_or_else(|| anyhow!("Worker timed out"))
+}
+
+#[test]
+fn worker_runs_effects_on_its_own_thread_and_recovers_from_errors() -> Result<()> {
+    in_repo(|repo| {
+        let (gate, outcomes) = mpsc::channel::<Result<()>>();
+        let caller = thread::current().id();
+        let worker = Worker::start(
+            repo.to_str().unwrap().into(),
+            "::@".into(),
+            |_| bail!("Unexpected file open"),
+            move |effect| {
+                assert_ne!(thread::current().id(), caller);
+                outcomes.recv_timeout(Duration::from_secs(5))??;
+                let JjEffect::View(spec) = effect else {
+                    bail!("Expected a view")
+                };
+                Ok(spec.command(&[]).output()?)
+            },
+        )?;
+        let mut session = wait(&worker)?;
+        for result in [Err(anyhow!("viewer failed")), Ok(())] {
+            let view = Command::View {
+                mode: ViewMode::Default,
+            };
+            worker.submit(session, Request::Dispatch(view))?;
+            worker.submit(wait(&worker)?, Request::ProcessQueue)?;
+            assert!(worker.wait_timeout(Duration::ZERO)?.is_none());
+            let failed = result.is_err();
+            gate.send(result)?;
+            session = wait(&worker)?;
+            assert_eq!(
+                matches!(session.info(), Some(Info::Error(e)) if e.contains("viewer failed")),
+                failed
+            );
+        }
+        assert!(matches!(
+            session.info(),
+            Some(Info::Commands { running: None, .. })
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn worker_reports_startup_failure_and_stops() -> Result<()> {
+    in_repo(|repo| {
+        let worker = Worker::start(
+            repo.join("missing").to_str().unwrap().into(),
+            "::@".into(),
+            |_| bail!("Unexpected file open"),
+            |effect| bail!("Unexpected frontend effect: {effect:?}"),
+        )?;
+        assert!(worker.wait_timeout(Duration::from_secs(5)).is_err());
+        assert!(matches!(wait(&worker), Err(e) if e.to_string() == "Worker stopped"));
+        Ok(())
+    })
 }
 
 #[test]

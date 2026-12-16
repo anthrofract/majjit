@@ -62,7 +62,7 @@ struct PendingPrompt {
     on_submit: OnSubmit,
 }
 
-type OnSubmit = Box<dyn FnOnce(&mut Session, String) -> Result<()>>;
+type OnSubmit = Box<dyn FnOnce(&mut Session, String) -> Result<()> + Send>;
 
 pub enum FileToOpen<'a> {
     WorkingCopy(&'a Path),
@@ -398,13 +398,8 @@ impl Session {
         self.saved.as_ref()?.file_path()
     }
 
-    pub fn is_saved(&self, id: &NodeId) -> bool {
-        let Some(saved) = &self.saved else {
-            return false;
-        };
-        id.commit_id() == saved.commit_id()
-            && (id.kind() == NodeKind::Commit
-                || (id.kind() == NodeKind::File && id.file_path() == saved.file_path()))
+    pub fn saved(&self) -> Option<&NodeId> {
+        self.saved.as_ref()
     }
 
     fn is_selected_working_copy(&self) -> bool {
@@ -699,7 +694,7 @@ impl Session {
         Ok(())
     }
 
-    fn display_error_lines(&mut self, err: &anyhow::Error) {
+    pub(crate) fn display_error_lines(&mut self, err: &anyhow::Error) {
         self.set_info(Some(InfoState::Error(err.to_string())));
     }
 
@@ -711,7 +706,7 @@ impl Session {
         &mut self,
         title: &'static str,
         kind: PromptKind,
-        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + 'static,
+        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + Send + 'static,
     ) {
         self.set_info(None);
         self.pending_prompt = Some(PendingPrompt {
@@ -724,7 +719,7 @@ impl Session {
         &mut self,
         title: &'static str,
         initial: impl Into<String>,
-        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + 'static,
+        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + Send + 'static,
     ) {
         self.start_prompt(
             title,
@@ -739,7 +734,7 @@ impl Session {
         &mut self,
         title: &'static str,
         mut candidates: Vec<Candidate>,
-        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + 'static,
+        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + Send + 'static,
     ) {
         if candidates.is_empty() {
             self.start_text_prompt(title, "", on_submit);
@@ -747,7 +742,13 @@ impl Session {
         }
         candidates.sort_by(|a, b| b.display.cmp(&a.display));
         candidates.dedup();
-        self.start_prompt(title, PromptKind::Select { candidates }, on_submit);
+        self.start_prompt(
+            title,
+            PromptKind::Select {
+                candidates: candidates.into(),
+            },
+            on_submit,
+        );
     }
 
     pub fn submit_prompt(&mut self, answer: Option<Answer>) -> Result<()> {

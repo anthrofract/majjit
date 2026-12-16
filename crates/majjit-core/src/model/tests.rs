@@ -49,7 +49,7 @@ fn folding_a_saved_file_does_not_move_its_highlight_to_the_next_row() -> Result<
 
     let highlighted: Vec<_> = session
         .visible_nodes()
-        .filter(|node| session.is_saved(&node.id))
+        .filter(|node| node.id.is_saved(session.saved()))
         .map(|node| node.id)
         .collect();
     assert_eq!(highlighted, [commit]);
@@ -57,7 +57,7 @@ fn folding_a_saved_file_does_not_move_its_highlight_to_the_next_row() -> Result<
 
     session.move_in()?;
     assert_eq!(session.selected(), Some(&file));
-    assert!(session.is_saved(&file));
+    assert!(file.is_saved(session.saved()));
     Ok(())
 }
 

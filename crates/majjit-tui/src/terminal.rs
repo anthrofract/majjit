@@ -1,37 +1,45 @@
+use crate::{tui::Tui, view::view};
 use anyhow::Result;
 use crossterm::{
     cursor::Show,
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use majjit_core::{FileToOpen, JjEffect};
-use ratatui::{Frame, backend::CrosstermBackend};
+use majjit_core::{FileToOpen, JjEffect, Session, Worker};
+use ratatui::backend::CrosstermBackend;
 use std::{
     env,
     io::{Stdout, stdout},
     panic,
     path::Path,
     process::{Command, Output, Stdio},
+    sync::Mutex,
+    time::Duration,
 };
 use terminal_colorsaurus::{ColorPalette, QueryOptions};
 
 pub struct Terminal {
-    backend: ratatui::Terminal<CrosstermBackend<Stdout>>,
+    backend: Mutex<ratatui::Terminal<CrosstermBackend<Stdout>>>,
 }
 
 impl Terminal {
     pub fn new() -> Result<Self> {
         install_panic_hook();
-        let mut terminal = Self {
-            backend: ratatui::Terminal::new(CrosstermBackend::new(stdout()))?,
+        let terminal = Self {
+            backend: Mutex::new(ratatui::Terminal::new(CrosstermBackend::new(stdout()))?),
         };
         terminal.enter()?;
         Ok(terminal)
     }
 
-    pub fn draw(&mut self, render: impl FnOnce(&mut Frame)) -> Result<()> {
-        self.backend.draw(render)?;
+    pub fn draw(&self, tui: &mut Tui) -> Result<()> {
+        self.backend
+            .lock()
+            .unwrap()
+            .draw(|frame| view(tui, frame))?;
         Ok(())
     }
 
@@ -39,7 +47,27 @@ impl Terminal {
         terminal_colorsaurus::color_palette(QueryOptions::default()).ok()
     }
 
-    pub fn open_file(&mut self, file: FileToOpen<'_>) -> Result<()> {
+    pub fn wait(&self, worker: &Worker, mut tui: Option<&mut Tui>) -> Result<Box<Session>> {
+        loop {
+            let ready = worker.wait_timeout(Duration::from_millis(80))?;
+            // Editors and pagers have exclusive use of the terminal while running
+            let mut terminal = self.backend.lock().unwrap();
+            let mut resized = false;
+            while event::poll(Duration::ZERO)? {
+                resized |= matches!(event::read()?, event::Event::Resize(..));
+            }
+            if let Some(session) = ready {
+                return Ok(session);
+            }
+            if let Some(tui) = &mut tui
+                && (tui.running || resized)
+            {
+                terminal.draw(|frame| view(tui, frame))?;
+            }
+        }
+    }
+
+    pub fn open_file(&self, file: FileToOpen<'_>) -> Result<()> {
         match file {
             FileToOpen::WorkingCopy(path) => self.open_in_editor(path),
             FileToOpen::Revision {
@@ -61,7 +89,7 @@ impl Terminal {
         }
     }
 
-    pub fn run_jj(&mut self, effect: &JjEffect) -> Result<Output> {
+    pub fn run_jj(&self, effect: &JjEffect) -> Result<Output> {
         let spec = match effect {
             JjEffect::View(spec) | JjEffect::Interactive(spec) => spec,
         };
@@ -71,12 +99,12 @@ impl Terminal {
             "ui.streampager.interface=full-screen-clear-output",
         ]);
         command.stdin(Stdio::inherit()).stdout(Stdio::inherit());
-        Ok(self.with_suspended(|| command.output())??)
+        self.with_suspended(|| command.output())
     }
 
-    fn open_in_editor(&mut self, path: &Path) -> Result<()> {
+    fn open_in_editor(&self, path: &Path) -> Result<()> {
         let editor = env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-        let status = self.with_suspended(|| Command::new(&editor).arg(path).status())??;
+        let status = self.with_suspended(|| Command::new(&editor).arg(path).status())?;
         if !status.success() {
             anyhow::bail!(
                 "'{editor}' exited with status {status} for '{}'",
@@ -86,17 +114,15 @@ impl Terminal {
         Ok(())
     }
 
-    fn with_suspended<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T> {
-        if let Err(err) = leave_terminal() {
-            self.resume()?;
-            return Err(err.into());
-        }
-        let result = operation();
-        self.resume()?;
-        Ok(result)
+    fn with_suspended<T>(&self, operation: impl FnOnce() -> std::io::Result<T>) -> Result<T> {
+        let mut terminal = self.backend.lock().unwrap();
+        let result = leave_terminal().and_then(|()| operation());
+        self.enter()?;
+        terminal.clear()?;
+        Ok(result?)
     }
 
-    fn enter(&mut self) -> Result<()> {
+    fn enter(&self) -> Result<()> {
         let result = enable_raw_mode().and_then(|()| {
             execute!(
                 stdout(),
@@ -109,15 +135,6 @@ impl Terminal {
             let _ = leave_terminal();
         }
         Ok(result?)
-    }
-
-    fn resume(&mut self) -> Result<()> {
-        self.enter()?;
-        if let Err(err) = self.backend.clear() {
-            let _ = leave_terminal();
-            return Err(err.into());
-        }
-        Ok(())
     }
 }
 

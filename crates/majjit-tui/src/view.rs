@@ -4,10 +4,7 @@ use crate::{
 };
 
 use ansi_to_tui::IntoText;
-use majjit_core::{
-    CommandOutput, Info,
-    prompt::{Candidate, Prompt, PromptKind},
-};
+use majjit_core::{CommandOutput, Info};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -19,28 +16,33 @@ use ratatui::{
 use terminal_colorsaurus::{Color as PaletteColor, ColorPalette};
 
 const FUZZY_HIGHLIGHT_COLOR: Color = Color::LightYellow;
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn view(tui: &mut Tui, frame: &mut Frame) {
     let layout = render_layout(tui, frame.area());
     frame.render_widget(render_header(tui), layout[0]);
     tui.log_list_state
-        .set_area(layout[1], tui.session.selected());
+        .set_area(layout[1], tui.selected.as_ref());
     render_log_list(tui, frame.buffer_mut(), layout[1]);
-    if let Some((prompt, input)) = tui.session.prompt().zip(tui.input.as_mut()) {
-        render_text_input(
-            tui.selection_colors.selected,
-            prompt,
-            input,
-            frame,
-            layout[2],
-        );
+    if let Some(input) = &mut tui.input {
+        render_text_input(tui.selection_colors.selected, input, frame, layout[2]);
     } else if let Some(info_list) = tui.info_list() {
         let block = Block::default()
             .borders(Borders::TOP)
             .border_style(Style::default().fg(Color::Blue));
         let inner = block.inner(layout[2]);
         frame.render_widget(block, layout[2]);
-        frame.render_widget(info_list, inner);
+        if tui.running {
+            // Keep the running command visible below any earlier output
+            let status = Line::raw(SPINNER[frame.count() % SPINNER.len()]);
+            let skip = (info_list.lines.len() + 1).saturating_sub(inner.height.into());
+            let lines = info_list.lines.iter().chain([&status]).skip(skip);
+            for (line, row) in lines.zip(inner.rows()) {
+                frame.render_widget(line, row);
+            }
+        } else {
+            frame.render_widget(info_list, inner);
+        }
     }
 }
 
@@ -65,7 +67,6 @@ pub fn info_text(info: Info<'_>) -> Result<Text<'static>, ansi_to_tui::Error> {
             }
             if let Some(args) = running {
                 lines.extend(command_header(args));
-                lines.push(Line::raw("Running..."));
             }
             Text::from(lines)
         }
@@ -93,7 +94,7 @@ fn render_layout(tui: &Tui, area: Rect) -> std::rc::Rc<[Rect]> {
         let base_height = 3 + fuzzy_lines + divider;
         base_height.min(area.height / 2)
     } else if let Some(info_list) = tui.info_list() {
-        info_list.lines.len() as u16 + 2
+        info_list.lines.len() as u16 + 2 + u16::from(tui.running)
     } else {
         0
     };
@@ -114,9 +115,9 @@ fn render_header(tui: &Tui) -> Paragraph<'_> {
         Span::styled(&tui.display_repository, Style::default().fg(Color::Green)),
         Span::raw("  "),
         Span::styled("revset: ", Style::default().fg(Color::Blue)),
-        Span::styled(tui.session.revset(), Style::default().fg(Color::Green)),
+        Span::styled(&tui.revset, Style::default().fg(Color::Green)),
     ];
-    if tui.session.ignore_immutable() {
+    if tui.ignore_immutable {
         header_spans.push(Span::styled(
             "  --ignore-immutable",
             Style::default().fg(Color::LightRed),
@@ -127,9 +128,8 @@ fn render_header(tui: &Tui) -> Paragraph<'_> {
 
 /// Renders only the rows visible in `area`, starting partway into the first node if needed
 fn render_log_list(tui: &Tui, buf: &mut Buffer, area: Rect) {
-    let session = &tui.session;
     let (first_node, skipped_lines) = tui.log_list_state.first_visible();
-    let selected = session.selected();
+    let selected = tui.selected.as_ref();
     let selected_style = Style::new().bold().bg(tui.selection_colors.selected);
     let saved_style = Style::new().bg(tui.selection_colors.saved);
 
@@ -141,7 +141,7 @@ fn render_log_list(tui: &Tui, buf: &mut Buffer, area: Rect) {
         .flat_map(|(id, text)| {
             let highlight = if selected == Some(id) {
                 Some(selected_style)
-            } else if session.is_saved(id) {
+            } else if id.is_saved(tui.saved.as_ref()) {
                 Some(saved_style)
             } else {
                 None
@@ -160,13 +160,7 @@ fn render_log_list(tui: &Tui, buf: &mut Buffer, area: Rect) {
     }
 }
 
-fn render_text_input(
-    selection_color: Color,
-    prompt: &Prompt,
-    input: &mut TextInput,
-    frame: &mut Frame,
-    area: Rect,
-) {
+fn render_text_input(selection_color: Color, input: &mut TextInput, frame: &mut Frame, area: Rect) {
     let input_block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(Color::Blue));
@@ -204,23 +198,15 @@ fn render_text_input(
 
     if let Some(candidates_area) = candidates_area
         && let Some(selection) = input.selection()
-        && let PromptKind::Select { candidates } = &prompt.kind
     {
-        render_fuzzy_candidates(
-            selection_color,
-            candidates,
-            selection,
-            frame,
-            candidates_area,
-        );
+        render_fuzzy_candidates(selection_color, selection, frame, candidates_area);
     }
 
-    render_prompt_and_textarea(prompt, input, frame, input_line_area);
+    render_prompt_and_textarea(input, frame, input_line_area);
 }
 
 fn render_fuzzy_candidates(
     selection_color: Color,
-    candidates: &[Candidate],
     selection: &Selection,
     frame: &mut Frame,
     area: Rect,
@@ -239,7 +225,7 @@ fn render_fuzzy_candidates(
 
     for (row_idx, filter_idx) in (start..end).enumerate() {
         let candidate = &filtered[filter_idx];
-        let text = &candidates[candidate.candidate_index].display;
+        let text = &selection.candidates[candidate.candidate_index].display;
         let is_selected = filter_idx == selected;
 
         let line = build_highlighted_line(
@@ -322,8 +308,8 @@ fn build_highlighted_line<'a>(
     Line::from(spans)
 }
 
-fn render_prompt_and_textarea(prompt: &Prompt, input: &TextInput, frame: &mut Frame, area: Rect) {
-    let prompt = format!("{}: ", prompt.title);
+fn render_prompt_and_textarea(input: &TextInput, frame: &mut Frame, area: Rect) {
+    let prompt = format!("{}: ", input.title);
     let prompt_width = (prompt.len() as u16).min(area.width);
     if prompt_width > 0 {
         frame.render_widget(

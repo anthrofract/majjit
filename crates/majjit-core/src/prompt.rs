@@ -8,7 +8,7 @@ pub struct Prompt {
 
 pub enum PromptKind {
     Text { initial: String },
-    Select { candidates: Vec<Candidate> },
+    Select { candidates: Arc<[Candidate]> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,11 +46,14 @@ impl Prompt {
             }
             (PromptKind::Select { candidates }, Answer::Choice(index)) => {
                 let choice = candidates
-                    .into_iter()
-                    .nth(index)
+                    .get(index)
                     .ok_or_else(|| anyhow!("Invalid choice for {}", self.title))?;
                 Ok(Some(
-                    choice.target.map_or(choice.display, |id| id.to_string()),
+                    choice
+                        .target
+                        .as_deref()
+                        .unwrap_or(&choice.display)
+                        .to_owned(),
                 ))
             }
             _ => bail!("Invalid answer for {}", self.title),

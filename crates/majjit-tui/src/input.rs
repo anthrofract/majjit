@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use majjit_core::prompt::{Answer, Candidate, Prompt, PromptKind};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -7,6 +9,7 @@ use ratatui_textarea::{CursorMove, TextArea};
 
 /// Editing state for the active prompt
 pub struct TextInput {
+    pub title: &'static str,
     textarea: TextArea<'static>,
     selection: Option<Selection>,
     viewport_height: usize,
@@ -14,6 +17,7 @@ pub struct TextInput {
 
 /// Candidates of a select prompt that match the query, ordered so the best match is last
 pub struct Selection {
+    pub candidates: Arc<[Candidate]>,
     filtered: Vec<FilteredCandidate>,
     selected: usize,
 }
@@ -29,7 +33,7 @@ impl TextInput {
         let (initial, selection) = match &prompt.kind {
             PromptKind::Text { initial } => (initial.clone(), None),
             PromptKind::Select { candidates } => {
-                (String::new(), Some(Selection::new(candidates, "")))
+                (String::new(), Some(Selection::new(candidates.clone())))
             }
         };
         let mut textarea = TextArea::new(vec![initial]);
@@ -37,13 +41,14 @@ impl TextInput {
         textarea.set_cursor_line_style(Style::default());
         textarea.set_block(Block::default());
         Self {
+            title: prompt.title,
             textarea,
             selection,
             viewport_height: 0,
         }
     }
 
-    pub fn key(&mut self, prompt: &Prompt, key: KeyEvent) {
+    pub fn key(&mut self, key: KeyEvent) {
         if let Some(selection) = &mut self.selection {
             let page = self.viewport_height.max(1);
             match key.code {
@@ -55,17 +60,17 @@ impl TextInput {
             }
         }
         self.textarea.input(key);
-        self.refilter(prompt);
+        self.refilter();
     }
 
     /// Inserts pasted text, joining its lines with spaces since the input holds a single line
-    pub fn paste(&mut self, prompt: &Prompt, text: &str) {
+    pub fn paste(&mut self, text: &str) {
         let lines: Vec<_> = text
             .split(['\r', '\n'])
             .filter(|line| !line.is_empty())
             .collect();
         self.textarea.insert_str(lines.join(" "));
-        self.refilter(prompt);
+        self.refilter();
     }
 
     /// The entered text, or the selected candidate; `None` when no candidate matches
@@ -92,18 +97,27 @@ impl TextInput {
         self.viewport_height = height;
     }
 
-    fn refilter(&mut self, prompt: &Prompt) {
-        if let (Some(selection), PromptKind::Select { candidates }) =
-            (&mut self.selection, &prompt.kind)
-        {
-            *selection = Selection::new(candidates, self.textarea.lines()[0].trim());
+    fn refilter(&mut self) {
+        if let Some(selection) = &mut self.selection {
+            selection.refilter(self.textarea.lines()[0].trim());
         }
     }
 }
 
 impl Selection {
-    fn new(candidates: &[Candidate], query: &str) -> Self {
-        let filtered: Vec<FilteredCandidate> = if query.is_empty() {
+    fn new(candidates: Arc<[Candidate]>) -> Self {
+        let mut selection = Self {
+            candidates,
+            filtered: Vec::new(),
+            selected: 0,
+        };
+        selection.refilter("");
+        selection
+    }
+
+    fn refilter(&mut self, query: &str) {
+        let candidates = &self.candidates;
+        self.filtered = if query.is_empty() {
             (0..candidates.len())
                 .map(|candidate_index| FilteredCandidate {
                     candidate_index,
@@ -129,10 +143,7 @@ impl Selection {
             filtered.sort_by_key(|filtered| filtered.score);
             filtered
         };
-        Self {
-            selected: filtered.len().saturating_sub(1),
-            filtered,
-        }
+        self.selected = self.filtered.len().saturating_sub(1);
     }
 
     pub fn filtered(&self) -> &[FilteredCandidate] {

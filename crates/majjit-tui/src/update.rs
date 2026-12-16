@@ -1,8 +1,8 @@
-use crate::{help, terminal::Terminal, tui::Tui};
+use crate::{help, tui::Tui};
 use anyhow::Result;
 use crossterm::event::{self, KeyCode, KeyModifiers, MouseEventKind};
 use majjit_core::{
-    NodeId, OperationMonitor, Session, command::Command, command_tree::Key, prompt::Answer,
+    NodeId, OperationMonitor, Request, Session, command::Command, command_tree::Key, prompt::Answer,
 };
 use ratatui::layout::Position;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 enum Event {
     Command(Command),
+    CommandKey(KeyCode),
     Clear,
     LeftMouseClick { row: u16, column: u16 },
     Quit,
@@ -26,19 +27,21 @@ enum Event {
     SubmitPrompt(Option<Answer>),
 }
 
-pub fn update(terminal: &mut Terminal, tui: &mut Tui, operations: &OperationMonitor) -> Result<()> {
-    if tui.session.has_queued_jj_commands() {
-        tui.session
-            .process_jj_command_queue(|effect| terminal.run_jj(effect))?;
-        tui.sync(false)?;
+pub fn update(
+    tui: &mut Tui,
+    session: &mut Session,
+    operations: &OperationMonitor,
+) -> Result<Option<Request>> {
+    if session.has_queued_jj_commands() {
+        return Ok(Some(Request::ProcessQueue));
     }
-    if !tui.session.has_queued_jj_commands() && operations.take_change()? {
-        handle_event(terminal, tui, Event::Command(Command::Refresh))?;
+    if operations.take_change()? {
+        return Ok(Some(Request::Dispatch(Command::Refresh)));
     }
-    if let Some(event) = poll_terminal_event(tui)? {
-        handle_event(terminal, tui, event)?;
+    match poll_terminal_event(tui)? {
+        Some(event) => handle_event(tui, session, event),
+        None => Ok(None),
     }
-    Ok(())
 }
 
 fn poll_terminal_event(tui: &mut Tui) -> Result<Option<Event>> {
@@ -46,14 +49,14 @@ fn poll_terminal_event(tui: &mut Tui) -> Result<Option<Event>> {
         return Ok(None);
     }
     let event = event::read()?;
-    if let Some((prompt, input)) = tui.session.prompt().zip(tui.input.as_mut()) {
+    if let Some(input) = &mut tui.input {
         match event {
             event::Event::Key(key) if key.kind == event::KeyEventKind::Press => match key.code {
                 KeyCode::Esc => return Ok(Some(Event::Clear)),
                 KeyCode::Enter => return Ok(Some(Event::SubmitPrompt(input.answer()))),
-                _ => input.key(prompt, key),
+                _ => input.key(key),
             },
-            event::Event::Paste(text) => input.paste(prompt, &text),
+            event::Event::Paste(text) => input.paste(&text),
             _ => {}
         }
         return Ok(None);
@@ -66,7 +69,7 @@ fn poll_terminal_event(tui: &mut Tui) -> Result<Option<Event>> {
     })
 }
 
-fn handle_key(tui: &mut Tui, key: event::KeyEvent) -> Option<Event> {
+fn handle_key(tui: &Tui, key: event::KeyEvent) -> Option<Event> {
     match key.code {
         KeyCode::Char('q') => Some(Event::Quit),
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Event::Quit),
@@ -94,29 +97,29 @@ fn handle_key(tui: &mut Tui, key: event::KeyEvent) -> Option<Event> {
         KeyCode::Char('@') => Some(Event::Command(Command::SelectCurrentWorkingCopy)),
         KeyCode::Char('I') => Some(Event::Command(Command::ToggleIgnoreImmutable)),
         KeyCode::Char('?') => Some(Event::ShowHelp),
-        _ => handle_command_key(tui, key.code).map(Event::Command),
+        _ => Some(Event::CommandKey(key.code)),
     }
 }
 
-fn handle_command_key(tui: &mut Tui, key_code: KeyCode) -> Option<Command> {
+fn handle_command_key(tui: &mut Tui, session: &mut Session, key_code: KeyCode) -> Option<Command> {
     let node = match key_code {
-        KeyCode::Char(c) => tui.session.command_tree.press(Key::Char(c)),
-        KeyCode::Enter => tui.session.command_tree.press(Key::Enter),
+        KeyCode::Char(c) => session.command_tree.press(Key::Char(c)),
+        KeyCode::Enter => session.command_tree.press(Key::Enter),
         _ => None,
     };
     let Some(node) = node else {
-        tui.session.dismiss_info();
+        session.dismiss_info();
         help::display_unbound_error_lines(
             &mut tui.menu,
             &key_code,
-            !tui.session.command_tree.is_pending(),
+            !session.command_tree.is_pending(),
         );
         return None;
     };
     let action = node.action;
     if let Some(children) = &node.children {
         tui.menu = Some(help::submenu(children));
-        tui.session.dismiss_info();
+        session.dismiss_info();
     }
     action
 }
@@ -137,38 +140,33 @@ fn handle_mouse(mouse: event::MouseEvent) -> Option<Event> {
     }
 }
 
-fn handle_event(term: &mut Terminal, tui: &mut Tui, event: Event) -> Result<()> {
+fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Result<Option<Request>> {
     let previous_click = tui.last_left_click.take();
-    let session = &mut tui.session;
     let mut scrolled = false;
-    let result = match event {
-        Event::Command(command) => session.dispatch(command, |file| term.open_file(file)),
-        Event::Clear => {
-            session.clear();
-            Ok(())
+    match event {
+        Event::Command(command) => return Ok(Some(Request::Dispatch(command))),
+        Event::CommandKey(code) => {
+            if let Some(command) = handle_command_key(tui, session, code) {
+                return Ok(Some(Request::Dispatch(command)));
+            }
         }
-        Event::Quit => {
-            tui.quit = true;
-            Ok(())
-        }
+        Event::Clear => session.clear(),
+        Event::Quit => tui.quit = true,
         Event::SubmitPrompt(answer) => {
             tui.input = None;
-            session.submit_prompt(answer)
+            return Ok(Some(Request::SubmitPrompt(answer)));
         }
         Event::ShowHelp => {
             session.dismiss_info();
             tui.menu = Some(help::root(&session.command_tree));
-            Ok(())
         }
         Event::SelectNextNode => {
             let node = tui.log_list_state.step(session.selected(), 1);
             select(session, node);
-            Ok(())
         }
         Event::SelectPrevNode => {
             let node = tui.log_list_state.step(session.selected(), -1);
             select(session, node);
-            Ok(())
         }
         Event::LeftMouseClick { row, column } => {
             let position = Position::new(column, row);
@@ -178,13 +176,11 @@ fn handle_event(term: &mut Terminal, tui: &mut Tui, event: Event) -> Result<()> 
                 && now.duration_since(last_time) <= DOUBLE_CLICK_INTERVAL
             {
                 // The first click may have scrolled the selection away from this position
-                session.dispatch(Command::ToggleLogListFold, |file| term.open_file(file))
-            } else {
-                if let Some(node) = tui.log_list_state.node_at_position(position) {
-                    session.select(node.clone());
-                    tui.last_left_click = Some((position, now));
-                }
-                Ok(())
+                return Ok(Some(Request::Dispatch(Command::ToggleLogListFold)));
+            }
+            if let Some(node) = tui.log_list_state.node_at_position(position) {
+                session.select(node.clone());
+                tui.last_left_click = Some((position, now));
             }
         }
         Event::RightMouseClick { row, column } => {
@@ -193,39 +189,32 @@ fn handle_event(term: &mut Terminal, tui: &mut Tui, event: Event) -> Result<()> 
                 .node_at_position(Position::new(column, row))
             {
                 session.select(node.clone());
-                session.dispatch(Command::ToggleLogListFold, |file| term.open_file(file))
-            } else {
-                Ok(())
+                return Ok(Some(Request::Dispatch(Command::ToggleLogListFold)));
             }
         }
         Event::ScrollDown => {
             let node = tui.log_list_state.scroll(1, session.selected());
             select(session, node);
             scrolled = true;
-            Ok(())
-        }
-        Event::ScrollUp => {
-            let node = tui.log_list_state.scroll(-1, session.selected());
-            select(session, node);
-            scrolled = true;
-            Ok(())
         }
         Event::ScrollDownPage => {
             let node = tui.log_list_state.page_down(session.selected());
             select(session, node);
             scrolled = true;
-            Ok(())
+        }
+        Event::ScrollUp => {
+            let node = tui.log_list_state.scroll(-1, session.selected());
+            select(session, node);
+            scrolled = true;
         }
         Event::ScrollUpPage => {
             let node = tui.log_list_state.page_up(session.selected());
             select(session, node);
             scrolled = true;
-            Ok(())
         }
-    };
-    result?;
-    tui.sync(scrolled)?;
-    Ok(())
+    }
+    tui.sync(session, scrolled)?;
+    Ok(None)
 }
 
 fn select(session: &mut Session, node: Option<&NodeId>) {

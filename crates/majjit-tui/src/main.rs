@@ -11,11 +11,11 @@ mod view;
 
 use crate::tui::Tui;
 use crate::update::update;
-use crate::view::view;
 
 use anyhow::Result;
 use clap::Parser;
-use majjit_core::{DEFAULT_REVSET, OperationMonitor, Session};
+use majjit_core::{DEFAULT_REVSET, OperationMonitor, Worker};
+use std::sync::Arc;
 use terminal::Terminal;
 
 #[derive(Parser, Debug)]
@@ -45,13 +45,25 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = Args::parse();
-    let session = Session::new(&args.repository, args.revisions)?;
-    let mut terminal = Terminal::new()?;
+    let terminal = Arc::new(Terminal::new()?);
+    let editor = terminal.clone();
+    let pager = terminal.clone();
+    let worker = Worker::start(
+        args.repository,
+        args.revisions,
+        move |file| editor.open_file(file),
+        move |effect| pager.run_jj(effect),
+    )?;
+    let mut session = terminal.wait(&worker, None)?;
     let operations = OperationMonitor::start(session.repository())?;
-    let mut tui = Tui::new(session, terminal.query_color_palette().as_ref())?;
+    let mut tui = Tui::new(&mut session, terminal.query_color_palette().as_ref())?;
     while !tui.quit {
-        terminal.draw(|f| view(&mut tui, f))?;
-        update(&mut terminal, &mut tui, &operations)?;
+        terminal.draw(&mut tui)?;
+        if let Some(request) = update(&mut tui, &mut session, &operations)? {
+            worker.submit(session, request)?;
+            session = terminal.wait(&worker, Some(&mut tui))?;
+            tui.sync(&mut session, false)?;
+        }
     }
     Ok(())
 }
