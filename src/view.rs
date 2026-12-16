@@ -1,28 +1,22 @@
-use crate::model::{LOG_LIST_SCROLL_PADDING, Model, State, TextInputSession};
+use crate::model::{Model, State, TextInputSession};
 
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
-    widgets::{Block, Borders, List, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, Paragraph, Widget},
 };
 use terminal_colorsaurus::{Color as PaletteColor, ColorPalette};
 
 const FUZZY_HIGHLIGHT_COLOR: Color = Color::LightYellow;
 
 pub fn view(model: &mut Model, frame: &mut Frame) {
-    let saved_indices = model.get_saved_selection_flat_log_idxs();
     let layout = render_layout(model, frame.area());
     frame.render_widget(render_header(model), layout[0]);
-    let log_list = cached_log_list(
-        &mut model.log_list_cache,
-        &model.log_list,
-        saved_indices,
-        model.selection_colors,
-    );
-    frame.render_stateful_widget(log_list, layout[1], &mut model.log_list_state);
-    model.log_list_layout = layout[1];
+    model.log_list_state.set_area(layout[1]);
+    render_log_list(model, frame.buffer_mut(), layout[1]);
     if model.state == State::EnteringText {
         render_text_input(model, frame, layout[2]);
     } else if let Some(info_list) = render_info_list(model) {
@@ -74,31 +68,29 @@ fn render_header(model: &Model) -> Paragraph<'_> {
     Paragraph::new(Line::from(header_spans))
 }
 
-// The model invalidates this list when canonical content or saved selection changes.
-fn cached_log_list<'a>(
-    cache: &'a mut Option<List<'static>>,
-    log_items: &[Text<'static>],
-    saved_indices: (Option<usize>, Option<usize>),
-    selection_colors: SelectionColors,
-) -> &'a List<'static> {
-    cache.get_or_insert_with(|| {
-        let mut log_items = log_items.to_vec();
-        for idx in [saved_indices.0, saved_indices.1].into_iter().flatten() {
-            if let Some(item) = log_items.get_mut(idx) {
-                apply_saved_selection_highlight(item, selection_colors.saved);
-            }
-        }
-        List::new(log_items)
-            .highlight_style(Style::new().bold().bg(selection_colors.selected))
-            .scroll_padding(LOG_LIST_SCROLL_PADDING)
-    })
-}
+/// Renders only the rows visible in `area`, starting partway into the first node if needed
+fn render_log_list(model: &Model, buf: &mut Buffer, area: Rect) {
+    let (first_node, skipped_lines) = model.log_list_state.first_visible();
+    let selected = model.log_list_state.selected();
+    let (saved_from, saved_to) = model.get_saved_selection_flat_log_idxs();
+    let selected_style = Style::new().bold().bg(model.selection_colors.selected);
+    let saved_style = Style::new().bg(model.selection_colors.saved);
 
-fn apply_saved_selection_highlight(text: &mut ratatui::text::Text<'static>, color: Color) {
-    text.style = text.style.bg(color);
-    for line in &mut text.lines {
-        for span in &mut line.spans {
-            span.style = span.style.bg(color);
+    let rows = model
+        .log_list
+        .iter()
+        .enumerate()
+        .skip(first_node)
+        .flat_map(|(idx, text)| text.lines.iter().map(move |line| (idx, text.style, line)))
+        .skip(skipped_lines)
+        .zip(area.rows());
+    for ((idx, text_style, line), row) in rows {
+        buf.set_style(row, text_style);
+        line.render(row, buf);
+        if idx == selected {
+            buf.set_style(row, selected_style);
+        } else if saved_from == Some(idx) || saved_to == Some(idx) {
+            buf.set_style(row, saved_style);
         }
     }
 }

@@ -1,4 +1,5 @@
 mod command_tree;
+mod log_list;
 mod log_tree;
 mod model;
 mod op_heads;

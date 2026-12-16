@@ -523,11 +523,11 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
 
         // Navigation
         Message::ScrollDownPage => {
-            model.scroll_down_page();
+            model.log_list_state.page_down();
             Ok(())
         }
         Message::ScrollUpPage => {
-            model.scroll_up_page();
+            model.log_list_state.page_up();
             Ok(())
         }
         Message::SelectByBookmark => {
@@ -551,13 +551,13 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
             Ok(())
         }
         Message::SelectNextNode => {
-            model.select_next_node();
+            model.log_list_state.select_next();
             Ok(())
         }
         Message::MoveIn => model.move_in(),
         Message::SelectParentNode => model.select_parent_node(),
         Message::SelectPrevNode => {
-            model.select_prev_node();
+            model.log_list_state.select_previous();
             Ok(())
         }
         Message::MoveOut => model.move_out(),
@@ -574,21 +574,25 @@ fn handle_msg(term: &mut Terminal, model: &mut Model, msg: Message) -> Result<()
                 // The first click already selected the node and may have scrolled the list
                 model.toggle_current_fold()
             } else {
-                model.last_left_click = Some((position, now));
-                model.handle_mouse_click(row, column);
+                if model.log_list_state.select_at(position) {
+                    model.last_left_click = Some((position, now));
+                }
                 Ok(())
             }
         }
         Message::RightMouseClick { row, column } => {
-            model.handle_mouse_click(row, column);
-            model.toggle_current_fold()
+            if model.log_list_state.select_at(Position::new(column, row)) {
+                model.toggle_current_fold()
+            } else {
+                Ok(())
+            }
         }
         Message::ScrollDown => {
-            model.scroll_down_once();
+            model.log_list_state.scroll(1);
             Ok(())
         }
         Message::ScrollUp => {
-            model.scroll_up_once();
+            model.log_list_state.scroll(-1);
             Ok(())
         }
 

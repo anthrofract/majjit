@@ -1,5 +1,6 @@
 use crate::{
     command_tree::{CommandTree, display_unbound_error_lines},
+    log_list::LogListState,
     log_tree::{JjLog, LogTreeNode, TreePosition, get_parent_tree_position},
     shell_out::{
         InteractiveJjCommand, JjCommand, JjCommandError, QueuedJjCommand, open_file_in_editor,
@@ -19,10 +20,9 @@ use ansi_to_tui::IntoText;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
-    layout::{Position, Rect},
+    layout::Position,
     style::Style,
     text::{Line, Text},
-    widgets::{List, ListState},
 };
 use ratatui_textarea::{CursorMove, TextArea};
 use std::time::Instant;
@@ -30,8 +30,6 @@ use terminal_colorsaurus::ColorPalette;
 
 pub const DEFAULT_REVSET: &str =
     "present(@) | ancestors(immutable_heads().., 32) | remote_bookmarks() | root()";
-
-pub(crate) const LOG_LIST_SCROLL_PADDING: usize = 5;
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub enum State {
@@ -102,20 +100,12 @@ pub struct Model {
     jj_log: JjLog,
     operation_id: Option<String>,
     pub log_list: Vec<Text<'static>>,
-    pub(crate) log_list_cache: Option<List<'static>>,
-    pub log_list_state: ListState,
+    pub log_list_state: LogListState,
     log_list_tree_positions: Vec<TreePosition>,
-    pub log_list_layout: Rect,
     pub last_left_click: Option<(Position, Instant)>,
     pub fuzzy_viewport_height: usize,
     pub info_list: Option<Text<'static>>,
     pub text_input: Option<TextInputSession>,
-}
-
-#[derive(Debug)]
-enum ScrollDirection {
-    Up,
-    Down,
 }
 
 impl Model {
@@ -136,10 +126,8 @@ impl Model {
             jj_log: JjLog::new()?,
             operation_id: None,
             log_list: Vec::new(),
-            log_list_cache: None,
-            log_list_state: ListState::default(),
+            log_list_state: LogListState::default(),
             log_list_tree_positions: Vec::new(),
-            log_list_layout: Rect::ZERO,
             last_left_click: None,
             fuzzy_viewport_height: 0,
             info_list: None,
@@ -161,24 +149,24 @@ impl Model {
         self.state = State::Quit;
     }
 
-    fn reset_log_list_selection(&mut self) -> Result<()> {
+    fn reset_log_list_selection(&mut self, selected_change_id: Option<&str>) -> Result<()> {
         self.sync_log_list()?;
-        let list_idx = self
-            .jj_log
-            .get_current_commit()
+        let list_idx = selected_change_id
+            .and_then(|id| self.jj_log.get_commit(id))
+            .or_else(|| self.jj_log.get_current_commit())
             .map_or(0, |commit| commit.flat_log_idx());
-        self.log_select(list_idx);
+        self.log_list_state.select(list_idx);
         Ok(())
     }
 
     fn sync(&mut self) -> Result<()> {
         let operation_id = self.current_operation_id()?;
-        self.load_log(operation_id)
+        self.load_log(operation_id, None)
     }
 
-    fn load_log(&mut self, operation_id: String) -> Result<()> {
+    fn load_log(&mut self, operation_id: String, selected_change_id: Option<&str>) -> Result<()> {
         self.jj_log.load_log_tree(&self.global_args, &self.revset)?;
-        self.reset_log_list_selection()?;
+        self.reset_log_list_selection(selected_change_id)?;
         // Capture the operation before loading the log so a concurrent external
         // operation cannot be mistaken for one already displayed.
         self.operation_id = Some(operation_id);
@@ -195,10 +183,7 @@ impl Model {
 
     fn sync_log_list(&mut self) -> Result<()> {
         (self.log_list, self.log_list_tree_positions) = self.jj_log.flatten_log()?;
-        self.log_list_cache = None;
-        // Keep offset in bounds if the list shrank before the next render
-        *self.log_list_state.offset_mut() =
-            self.log_offset().min(self.log_list.len().saturating_sub(1));
+        self.log_list_state.reindex(&self.log_list);
         Ok(())
     }
 
@@ -209,11 +194,7 @@ impl Model {
         }
         self.clear();
         let selected_change_id = self.get_selected_change_id().map(String::from);
-        self.load_log(operation_id)?;
-        if let Some(commit) = selected_change_id.and_then(|id| self.jj_log.get_commit(&id)) {
-            self.log_select(commit.flat_log_idx());
-        }
-        Ok(())
+        self.load_log(operation_id, selected_change_id.as_deref())
     }
 
     pub fn has_queued_jj_commands(&self) -> bool {
@@ -224,20 +205,8 @@ impl Model {
         self.global_args.ignore_immutable = !self.global_args.ignore_immutable;
     }
 
-    fn log_offset(&self) -> usize {
-        self.log_list_state.offset()
-    }
-
-    fn log_selected(&self) -> usize {
-        self.log_list_state.selected().unwrap()
-    }
-
-    fn log_select(&mut self, idx: usize) {
-        self.log_list_state.select(Some(idx));
-    }
-
     fn get_selected_tree_position(&self) -> TreePosition {
-        self.log_list_tree_positions[self.log_selected()].clone()
+        self.log_list_tree_positions[self.log_list_state.selected()].clone()
     }
 
     fn get_selected_change_id(&self) -> Option<&str> {
@@ -424,28 +393,16 @@ impl Model {
         Ok(names)
     }
 
-    pub fn select_next_node(&mut self) {
-        if self.log_list_state.selected().unwrap() < self.log_list.len() - 1 {
-            self.log_list_state.select_next();
-        }
-    }
-
-    pub fn select_prev_node(&mut self) {
-        if self.log_list_state.selected().unwrap() > 0 {
-            self.log_list_state.select_previous();
-        }
-    }
-
     pub fn select_current_working_copy(&mut self) {
         if let Some(commit) = self.jj_log.get_current_commit() {
-            self.log_select(commit.flat_log_idx());
+            self.log_list_state.select(commit.flat_log_idx());
         }
     }
 
     pub fn reset_log_view(&mut self) -> Result<()> {
         self.jj_log.reset_folds();
         self.jj_log.unfold_current_commit(&self.global_args)?;
-        self.reset_log_list_selection()
+        self.reset_log_list_selection(None)
     }
 
     fn log_revset_candidates(&self, with_log_idx_targets: bool) -> Vec<FuzzyCandidate> {
@@ -554,7 +511,7 @@ impl Model {
         let tree_pos = self.get_selected_tree_position();
         if let Some(parent_pos) = get_parent_tree_position(&tree_pos) {
             let parent_node_idx = self.jj_log.get_tree_node(&parent_pos)?.flat_log_idx();
-            self.log_select(parent_node_idx);
+            self.log_list_state.select(parent_node_idx);
         }
         Ok(())
     }
@@ -567,13 +524,13 @@ impl Model {
             self.sync_log_list()?;
         }
 
-        let child_idx = self.log_selected() + 1;
+        let child_idx = self.log_list_state.selected() + 1;
         if self
             .log_list_tree_positions
             .get(child_idx)
             .is_some_and(|pos| pos.len() == tree_pos.len() + 1 && pos.starts_with(&tree_pos))
         {
-            self.log_select(child_idx);
+            self.log_list_state.select(child_idx);
         }
         Ok(())
     }
@@ -585,7 +542,7 @@ impl Model {
             let parent_idx = parent.flat_log_idx();
             parent.toggle_fold(&self.global_args)?;
             self.sync_log_list()?;
-            self.log_select(parent_idx);
+            self.log_list_state.select(parent_idx);
         }
         Ok(())
     }
@@ -594,7 +551,7 @@ impl Model {
         let tree_pos = self.get_selected_tree_position();
         let log_list_selected_idx = self.jj_log.toggle_fold(&self.global_args, &tree_pos)?;
         self.sync_log_list()?;
-        self.log_select(log_list_selected_idx);
+        self.log_list_state.select(log_list_selected_idx);
         Ok(())
     }
 
@@ -602,9 +559,7 @@ impl Model {
         self.state = State::Running;
         self.text_input = None;
         self.info_list = None;
-        if self.saved_tree_position.take().is_some() {
-            self.log_list_cache = None;
-        }
+        self.saved_tree_position = None;
         self.saved_change_id = None;
         self.saved_file_path = None;
         self.command_keys.clear();
@@ -970,7 +925,7 @@ impl Model {
 
     fn apply_select_in_revset_from_input(&mut self, index: String) -> Result<()> {
         if let Ok(idx) = index.parse::<usize>() {
-            self.log_select(idx);
+            self.log_list_state.select(idx);
         }
         Ok(())
     }
@@ -1006,118 +961,6 @@ impl Model {
         None
     }
 
-    pub fn scroll_down_once(&mut self) {
-        if self.log_selected() <= self.log_offset() + LOG_LIST_SCROLL_PADDING {
-            self.select_next_node();
-        }
-        // Keep offset in bounds in case another event arrives before render
-        *self.log_list_state.offset_mut() =
-            (self.log_offset() + 1).min(self.log_list.len().saturating_sub(1));
-    }
-
-    pub fn scroll_up_once(&mut self) {
-        if self.log_offset() == 0 {
-            return;
-        }
-        let last_node_visible = self.line_dist_to_dest_node(
-            self.log_list_layout.height as usize - 1,
-            self.log_offset(),
-            &ScrollDirection::Down,
-        );
-        // Saturate so short lists don't underflow below the scroll padding
-        if self.log_selected() >= last_node_visible.saturating_sub(1 + LOG_LIST_SCROLL_PADDING) {
-            self.select_prev_node();
-        }
-        *self.log_list_state.offset_mut() = self.log_offset().saturating_sub(1);
-    }
-
-    pub fn scroll_down_page(&mut self) {
-        self.scroll_lines(self.log_list_layout.height as usize, &ScrollDirection::Down);
-    }
-
-    pub fn scroll_up_page(&mut self) {
-        self.scroll_lines(self.log_list_layout.height as usize, &ScrollDirection::Up);
-    }
-
-    fn scroll_lines(&mut self, num_lines: usize, direction: &ScrollDirection) {
-        // Saturate in case a reload moved selection above offset before the next render
-        let selected_node_dist_from_offset = self.log_selected().saturating_sub(self.log_offset());
-        let mut target_offset =
-            self.line_dist_to_dest_node(num_lines, self.log_offset(), direction);
-        // Clamp so preserving selection distance doesn't overshoot the end of the list
-        let mut target_node =
-            (target_offset + selected_node_dist_from_offset).min(self.log_list.len() - 1);
-        match direction {
-            ScrollDirection::Down => {
-                if target_offset == self.log_list.len() - 1 {
-                    target_node = target_offset;
-                    target_offset = self.log_offset();
-                }
-            }
-            ScrollDirection::Up => {
-                // If we're already at the top of the page, then move selection to the top as well
-                if target_offset == 0 && target_offset == self.log_offset() {
-                    target_node = 0;
-                }
-            }
-        }
-        self.log_select(target_node);
-        *self.log_list_state.offset_mut() = target_offset;
-    }
-
-    pub fn handle_mouse_click(&mut self, row: u16, column: u16) {
-        let Rect {
-            x,
-            y,
-            width,
-            height,
-        } = self.log_list_layout;
-
-        // Check if inside log list
-        if row < y || row >= y + height || column < x || column >= x + width {
-            return;
-        }
-
-        let target_node = self.line_dist_to_dest_node(
-            row as usize - y as usize,
-            self.log_offset(),
-            &ScrollDirection::Down,
-        );
-        self.log_select(target_node);
-    }
-
-    // Since some nodes contain multiple lines, we need a way to determine the destination node
-    // which is n lines away from the starting node.
-    fn line_dist_to_dest_node(
-        &self,
-        line_dist: usize,
-        starting_node: usize,
-        direction: &ScrollDirection,
-    ) -> usize {
-        let mut current_node = starting_node;
-        let mut lines_traversed = 0;
-        loop {
-            let lines_in_node = self.log_list[current_node].lines.len();
-            lines_traversed += lines_in_node;
-
-            // Stop if we've found the dest node or have no further to traverse
-            if match direction {
-                ScrollDirection::Down => current_node == self.log_list.len() - 1,
-                ScrollDirection::Up => current_node == 0,
-            } || lines_traversed > line_dist
-            {
-                break;
-            }
-
-            match direction {
-                ScrollDirection::Down => current_node += 1,
-                ScrollDirection::Up => current_node -= 1,
-            }
-        }
-
-        current_node
-    }
-
     pub fn save_selection(&mut self) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             self.clear();
@@ -1125,11 +968,7 @@ impl Model {
         };
         self.saved_change_id = Some(change_id.to_string());
         self.saved_file_path = self.get_selected_file_path().map(String::from);
-        let tree_position = self.get_selected_tree_position();
-        if self.saved_tree_position.as_ref() != Some(&tree_position) {
-            self.saved_tree_position = Some(tree_position);
-            self.log_list_cache = None;
-        }
+        self.saved_tree_position = Some(self.get_selected_tree_position());
 
         Ok(())
     }
