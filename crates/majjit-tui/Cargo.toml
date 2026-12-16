@@ -1,0 +1,25 @@
+[package]
+name = "majjit-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "majjit"
+path = "src/main.rs"
+
+[dependencies]
+ansi-to-tui = "9.0.0"
+anyhow.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+fuzzy-matcher = "0.3.7"
+indexmap.workspace = true
+majjit-core.workspace = true
+ratatui = "0.30.2"
+ratatui-textarea = "0.9.5"
+tempfile.workspace = true
+terminal-colorsaurus = "1.0.3"
+
+[dev-dependencies]
+majjit-core = { workspace = true, features = ["test-fixtures"] }
