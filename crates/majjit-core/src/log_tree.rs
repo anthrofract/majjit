@@ -24,9 +24,17 @@ pub struct JjLog {
 
 impl JjLog {
     pub fn load_log_tree(&mut self, global_args: &GlobalArgs, revset: &str) -> Result<()> {
-        let mut tree = CommitOrText::load_all(global_args, revset)?;
-        self.restore_folds(&mut tree, global_args)?;
-        self.log_tree = tree;
+        let mut next = Self {
+            log_tree: CommitOrText::load_all(global_args, revset)?,
+        };
+        if let (Some(old), Some(new)) = (self.get_current_commit(), next.get_current_commit())
+            && old.change_id != new.change_id
+        {
+            next.unfold_current_commit(global_args)?;
+        } else {
+            self.restore_folds(&mut next.log_tree, global_args)?;
+        }
+        *self = next;
         Ok(())
     }
 

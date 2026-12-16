@@ -84,6 +84,10 @@ fn refresh_preserves_expanded_files_but_only_restores_hunks_for_the_same_commit(
         assert_eq!(replacement.id.file_path(), Some("notes.txt"));
         assert_ne!(replacement.id, hunk);
         assert_eq!(replacement.folded, Some(false));
+
+        jj(repo, &["describe", "-m", "updated"])?;
+        dispatch(&mut s, Command::Refresh)?;
+        assert!(s.visible_nodes().any(|n| n.id.kind() == NodeKind::Hunk));
         Ok(())
     })
 }
@@ -99,6 +103,11 @@ fn external_new_keeps_the_selected_revision_and_opens_its_historical_contents() 
         fs::write(file, "current\n")?;
         dispatch(&mut s, Command::Refresh)?;
         assert_eq!(s.selected(), Some(&previous));
+        assert_eq!(
+            s.visible_nodes().find(|n| n.id == previous).unwrap().folded,
+            Some(true)
+        );
+        assert_eq!(s.visible_nodes().next().unwrap().folded, Some(false));
         dispatch(&mut s, Command::MoveIn)?;
         let mut opened = None;
         s.dispatch(Command::Open, |file| {
@@ -117,6 +126,16 @@ fn external_new_keeps_the_selected_revision_and_opens_its_historical_contents() 
             Ok(())
         })?;
         assert_eq!(opened.as_deref(), Some("previous\n"));
+
+        dispatch(&mut s, Command::MoveIn)?;
+        assert!(s.visible_nodes().any(|n| n.id.kind() == NodeKind::Hunk));
+        jj(repo, &["edit", "@-"])?;
+        dispatch(&mut s, Command::Refresh)?;
+        let mut nodes = s.visible_nodes();
+        assert_eq!(nodes.next().unwrap().folded, Some(false));
+        let file = nodes.next().unwrap();
+        assert_eq!(file.id.file_path(), Some("notes.txt"));
+        assert_eq!(file.folded, Some(true));
         Ok(())
     })
 }
