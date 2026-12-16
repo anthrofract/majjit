@@ -1,4 +1,7 @@
-use crate::{help, tui::Tui};
+use crate::{
+    help::{self, Menu},
+    tui::Tui,
+};
 use anyhow::Result;
 use crossterm::event::{self, KeyCode, KeyModifiers, MouseEventKind};
 use majjit_core::{
@@ -32,10 +35,14 @@ pub fn update(
     session: &mut Session,
     operations: &OperationMonitor,
 ) -> Result<Option<Request>> {
-    if operations.take_change()? {
+    // Defer auto-refresh while a prompt is active so background ops don't discard user input
+    if tui.input.is_none() && operations.take_change()? {
         return Ok(Some(Request::Dispatch(Command::Refresh)));
     }
-    Ok(poll_terminal_event(tui)?.and_then(|event| handle_event(tui, session, event)))
+    match poll_terminal_event(tui)? {
+        Some(event) => handle_event(tui, session, event),
+        None => Ok(None),
+    }
 }
 
 fn poll_terminal_event(tui: &mut Tui) -> Result<Option<Event>> {
@@ -97,22 +104,18 @@ fn handle_key(tui: &Tui, key: event::KeyEvent) -> Option<Event> {
 
 fn handle_command_key(tui: &mut Tui, session: &mut Session, key_code: KeyCode) -> Option<Command> {
     let node = match key_code {
-        KeyCode::Char(c) => session.command_tree.press(Key::Char(c)),
-        KeyCode::Enter => session.command_tree.press(Key::Enter),
+        KeyCode::Char(c) => tui.command_tree.press(Key::Char(c)),
+        KeyCode::Enter => tui.command_tree.press(Key::Enter),
         _ => None,
     };
     let Some(node) = node else {
         session.dismiss_info();
-        help::display_unbound_error_lines(
-            &mut tui.menu,
-            &key_code,
-            !session.command_tree.is_pending(),
-        );
+        Menu::set_unbound(&mut tui.menu, key_code, !tui.command_tree.is_pending());
         return None;
     };
     let action = node.action;
     if let Some(children) = &node.children {
-        tui.menu = Some(help::submenu(children));
+        tui.menu = Some(Menu::help(help::submenu(children)));
         session.dismiss_info();
     }
     action
@@ -134,25 +137,40 @@ fn handle_mouse(mouse: event::MouseEvent) -> Option<Event> {
     }
 }
 
-fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Request> {
+fn dispatch_or_queue(session: &mut Session, command: Command) -> Result<Option<Request>> {
+    if session.is_local(&command) {
+        session.dispatch_local(command)?;
+        Ok(None)
+    } else {
+        Ok(Some(Request::Dispatch(command)))
+    }
+}
+
+fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Result<Option<Request>> {
     let previous_click = tui.last_left_click.take();
     let mut scrolled = false;
     match event {
-        Event::Command(command) => return Some(Request::Dispatch(command)),
+        Event::Command(command) => {
+            if let Some(request) = dispatch_or_queue(session, command)? {
+                return Ok(Some(request));
+            }
+        }
         Event::CommandKey(code) => {
-            if let Some(command) = handle_command_key(tui, session, code) {
-                return Some(Request::Dispatch(command));
+            if let Some(command) = handle_command_key(tui, session, code)
+                && let Some(request) = dispatch_or_queue(session, command)?
+            {
+                return Ok(Some(request));
             }
         }
         Event::Clear => session.clear(),
         Event::Quit => tui.quit = true,
         Event::SubmitPrompt(answer) => {
             tui.input = None;
-            return Some(Request::SubmitPrompt(answer));
+            return Ok(Some(Request::SubmitPrompt(answer)));
         }
         Event::ShowHelp => {
             session.dismiss_info();
-            tui.menu = Some(help::root(&session.command_tree));
+            tui.menu = Some(Menu::help(help::root(&tui.command_tree)));
         }
         Event::SelectNextNode => {
             let node = tui.log_list_state.step(session.selected(), 1);
@@ -170,7 +188,11 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Re
                 && now.duration_since(last_time) <= DOUBLE_CLICK_INTERVAL
             {
                 // The first click may have scrolled the selection away from this position
-                return Some(Request::Dispatch(Command::ToggleLogListFold));
+                if let Some(request) = dispatch_or_queue(session, Command::ToggleLogListFold)? {
+                    return Ok(Some(request));
+                }
+                tui.sync(session, false);
+                return Ok(None);
             }
             if let Some(node) = tui.log_list_state.node_at_position(position)
                 && session.select(node.clone())
@@ -184,7 +206,11 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Re
                 .node_at_position(Position::new(column, row))
                 && session.select(node.clone())
             {
-                return Some(Request::Dispatch(Command::ToggleLogListFold));
+                if let Some(request) = dispatch_or_queue(session, Command::ToggleLogListFold)? {
+                    return Ok(Some(request));
+                }
+                tui.sync(session, false);
+                return Ok(None);
             }
         }
         Event::ScrollDown => {
@@ -209,7 +235,7 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Re
         }
     }
     tui.sync(session, scrolled);
-    None
+    Ok(None)
 }
 
 fn select(session: &mut Session, node: Option<&NodeId>) {

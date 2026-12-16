@@ -29,6 +29,53 @@ const GENERAL_HELP: [(&str, &str); 5] = [
 
 type HelpColumnGroup = (&'static str, Vec<Line<'static>>);
 
+/// Bottom-panel menu state (help popup, optional unbound-key notice, or both)
+pub struct Menu {
+    base: Option<Text<'static>>,
+    rendered: Text<'static>,
+}
+
+impl Menu {
+    pub fn help(text: Text<'static>) -> Self {
+        Self {
+            rendered: text.clone(),
+            base: Some(text),
+        }
+    }
+
+    pub fn set_unbound(slot: &mut Option<Self>, key_code: KeyCode, clear_existing: bool) {
+        let base = if clear_existing {
+            None
+        } else {
+            slot.as_ref().and_then(|menu| menu.base.clone())
+        };
+        let error_line = unbound_line(key_code);
+        let rendered = match &base {
+            Some(base) if !base.lines.is_empty() => {
+                let mut lines = base.lines.clone();
+                lines.push(Line::default());
+                lines.push(error_line);
+                lines.into()
+            }
+            _ => error_line.into(),
+        };
+        *slot = Some(Self { base, rendered });
+    }
+
+    pub fn text(&self) -> &Text<'static> {
+        &self.rendered
+    }
+}
+
+fn unbound_line(key_code: KeyCode) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(" Unbound suffix: ", Style::default().fg(Color::Red)),
+        Span::raw("'"),
+        Span::styled(format!("{key_code}"), Style::default().fg(Color::Green)),
+        Span::raw("'"),
+    ])
+}
+
 pub fn root(tree: &CommandTree) -> Text<'static> {
     render_help_text(command_groups(tree.children()).chain([
         ("Navigation", static_lines(&NAVIGATION_HELP)),
@@ -105,34 +152,4 @@ fn render_help_text(groups: impl IntoIterator<Item = HelpColumnGroup>) -> Text<'
         .collect();
 
     lines.into()
-}
-
-pub fn display_unbound_error_lines(
-    info_list: &mut Option<Text<'static>>,
-    key_code: &KeyCode,
-    clear_existing: bool,
-) {
-    let error_line = Line::from(vec![
-        Span::styled(" Unbound suffix: ", Style::default().fg(Color::Red)),
-        Span::raw("'"),
-        Span::styled(format!("{key_code}"), Style::default().fg(Color::Green)),
-        Span::raw("'"),
-    ]);
-    if clear_existing || info_list.is_none() {
-        *info_list = Some(error_line.into());
-    } else if let Some(info_list) = info_list {
-        let add_blank_line = info_list.lines.first().unwrap().spans[0] != error_line.spans[0];
-        if let Some(last_line) = info_list.lines.last()
-            && !last_line.spans.is_empty()
-            && last_line.spans[0] == error_line.spans[0]
-        {
-            info_list.lines.pop();
-            info_list.lines.pop();
-        }
-
-        if add_blank_line {
-            info_list.lines.push(Line::from(vec![]));
-        }
-        info_list.lines.push(error_line);
-    }
 }

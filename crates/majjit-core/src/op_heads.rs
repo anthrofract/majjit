@@ -1,19 +1,21 @@
 //! Watches the repository's jj operation heads, so majjit refreshes after jj operations from
 //! anywhere, including the working copy snapshots jj takes when its watchman trigger is on.
 
+use anyhow::{Result, anyhow};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, unbounded,
+};
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
-    sync::mpsc::{
-        Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError, channel,
-        sync_channel,
-    },
+    sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-use anyhow::{Result, anyhow};
-
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct OperationMonitor {
     changes: Receiver<()>,
@@ -24,15 +26,25 @@ pub struct OperationMonitor {
 
 impl OperationMonitor {
     pub fn start(repository: &str) -> Result<Self> {
+        Self::start_with_wake(repository, || {})
+    }
+
+    pub fn start_with_wake(
+        repository: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
         let operation_heads = operation_heads_dir(Path::new(repository))?;
-        let (change_tx, changes) = sync_channel(1);
-        let (error_tx, errors) = channel();
-        let (shutdown, shutdown_rx) = channel();
+        let initial = read_heads(&operation_heads)?;
+        let wake: Wake = Arc::new(wake);
+        let (change_tx, changes) = bounded(1);
+        let (error_tx, errors) = unbounded();
+        let (shutdown, shutdown_rx) = bounded(0);
         let thread = thread::Builder::new()
             .name("majjit-op-heads".to_string())
             .spawn(move || {
-                if let Err(err) = poll(&operation_heads, &change_tx, &shutdown_rx) {
+                if let Err(err) = poll(&operation_heads, initial, &change_tx, &shutdown_rx, &wake) {
                     let _ = error_tx.send(err);
+                    wake();
                 }
             })?;
 
@@ -65,7 +77,7 @@ impl OperationMonitor {
 
 impl Drop for OperationMonitor {
     fn drop(&mut self) {
-        // Dropping the sender wakes the polling thread and stops it.
+        // Dropping the sender wakes the polling thread and stops it
         drop(self.shutdown.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -74,42 +86,60 @@ impl Drop for OperationMonitor {
 }
 
 fn operation_heads_dir(repository: &Path) -> Result<PathBuf> {
-    let jj_dir = repository.join(".jj");
+    let resolved = repository.canonicalize()?;
+    let jj_dir = resolved
+        .ancestors()
+        .map(|dir| dir.join(".jj"))
+        .find(|dir| dir.is_dir())
+        .ok_or_else(|| anyhow!("No .jj directory found for {}", repository.display()))?;
     let repo_path = jj_dir.join("repo");
     let repo_path = if repo_path.is_file() {
         // Additional workspaces point at the shared repository rather than
-        // keeping their own operation store.
-        jj_dir.join(std::fs::read_to_string(repo_path)?)
+        // keeping their own operation store
+        let target = std::fs::read_to_string(repo_path)?;
+        jj_dir.join(target.trim_end_matches(['\r', '\n']))
     } else {
         repo_path
     };
     Ok(repo_path.join("op_heads").join("heads"))
 }
 
-fn poll(operation_heads: &Path, changes: &SyncSender<()>, shutdown: &Receiver<()>) -> Result<()> {
-    // Poll only the small shared head set, without running jj unless that set
-    // actually changes.
-    let mut previous = Vec::new();
-    let mut current = Vec::new();
-    loop {
-        current.clear();
-        for entry in std::fs::read_dir(operation_heads)? {
-            current.push(entry?.file_name());
-        }
-        current.sort_unstable();
-        if current != previous && !send_change(changes) {
-            return Ok(());
-        }
-        std::mem::swap(&mut previous, &mut current);
+fn read_heads(operation_heads: &Path) -> Result<Vec<OsString>> {
+    let mut heads = Vec::new();
+    for entry in std::fs::read_dir(operation_heads)? {
+        heads.push(entry?.file_name());
+    }
+    heads.sort_unstable();
+    Ok(heads)
+}
 
+fn poll(
+    operation_heads: &Path,
+    mut previous: Vec<OsString>,
+    changes: &Sender<()>,
+    shutdown: &Receiver<()>,
+    wake: &Wake,
+) -> Result<()> {
+    // Poll only the small shared head set, without running jj unless that set
+    // actually changes
+    loop {
         match shutdown.recv_timeout(POLL_INTERVAL) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
+
+        let current = read_heads(operation_heads)?;
+        if current != previous {
+            if !send_change(changes) {
+                return Ok(());
+            }
+            wake();
+            previous = current;
+        }
     }
 }
 
-fn send_change(changes: &SyncSender<()>) -> bool {
+fn send_change(changes: &Sender<()>) -> bool {
     match changes.try_send(()) {
         Ok(()) | Err(TrySendError::Full(())) => true,
         Err(TrySendError::Disconnected(())) => false,

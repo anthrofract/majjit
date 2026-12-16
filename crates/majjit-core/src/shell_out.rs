@@ -1,10 +1,11 @@
-use crate::log_tree::COMMIT_FIELD_MARKER;
+use crate::log_tree::COMMIT_FIELD_MARKER_TEMPLATE;
 use anyhow::Result;
 use regex::Regex;
 use std::{
     borrow::Cow,
     env,
     ffi::OsStr,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::{Arc, LazyLock},
 };
@@ -20,6 +21,57 @@ static ANSI: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) fn strip_ansi(text: &str) -> Cow<'_, str> {
     ANSI.replace_all(text, "")
 }
+
+/// Outcome of a frontend-executed jj command, decoupled from `std::process::Output`
+/// so non-process runners (such as a Neovim `:terminal`) can report results portably
+#[derive(Debug, Clone)]
+pub struct CommandResult {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl From<Output> for CommandResult {
+    fn from(output: Output) -> Self {
+        Self {
+            success: output.status.success(),
+            stdout: decode_utf8(output.stdout),
+            stderr: decode_utf8(output.stderr),
+        }
+    }
+}
+
+fn decode_utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+const DEFAULT_CONFIGS: &[&str] = &[
+    r#"revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())'"#,
+    "template-aliases.\"format_short_change_id(id)\"=format_short_id(id)",
+    "template-aliases.\"format_short_id(id)\"=id.shortest(8)",
+    r#"template-aliases."format_short_signature(signature)"="coalesce(signature.email(), email_placeholder)""#,
+    r#"template-aliases."format_timestamp(timestamp)"='timestamp.local().format("%Y-%m-%d %H:%M:%S")'"#,
+    r#"templates.log_node=
+        coalesce(
+          if(!self, label("elided", "~")),
+          label(
+            separate(" ",
+              if(current_working_copy, "working_copy"),
+              if(immutable, "immutable"),
+              if(conflict, "conflict"),
+            ),
+            coalesce(
+              if(current_working_copy, "@"),
+              if(root, "┴"),
+              if(immutable, "●"),
+              if(conflict, "⊗"),
+              "○",
+            )
+          )
+        )
+    "#,
+];
 
 #[derive(Debug)]
 pub struct JjCommandSpec {
@@ -53,52 +105,58 @@ enum ReturnOutput {
     Stderr,
 }
 
-fn jj_command(repository: &str, config: Option<&OsStr>) -> Command {
+fn base_jj_command(repository: &str, cwd: &Path, config: Option<&OsStr>) -> Command {
     let mut command = Command::new("jj");
     if let Some(config) = config {
         command.env("JJ_CONFIG", config);
     }
     #[cfg(test)]
     crate::repository_tests::isolate(&mut command, repository.as_ref());
+    command.current_dir(cwd);
     command.args(["--repository", repository]);
     command
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct GlobalArgs {
-    pub repository: String,
+    pub repository: Arc<str>,
+    pub caller_cwd: Arc<Path>,
     pub ignore_immutable: bool,
     config: Option<Arc<OsStr>>,
 }
 
 impl GlobalArgs {
-    pub fn new(repository: String) -> Result<Self> {
+    pub fn new(repository: String, caller_cwd: PathBuf) -> Result<Self> {
         // Keep relative JJ_CONFIG paths anchored to the caller when jj runs in the workspace
         let config = if let Some(paths) = env::var_os("JJ_CONFIG") {
-            let cwd = env::current_dir()?;
             let paths = env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty());
-            Some(Arc::from(env::join_paths(paths.map(|p| cwd.join(p)))?))
+            Some(Arc::from(env::join_paths(
+                paths.map(|p| caller_cwd.join(p)),
+            )?))
         } else {
             None
         };
         Ok(Self {
-            repository,
+            repository: repository.into(),
+            caller_cwd: caller_cwd.into(),
             config,
             ignore_immutable: false,
         })
     }
 
     fn workspace_command(&self) -> Command {
-        let mut command = jj_command(&self.repository, self.config.as_deref());
-        command.current_dir(&self.repository);
-        command
+        base_jj_command(
+            &self.repository,
+            Path::new(&*self.repository),
+            self.config.as_deref(),
+        )
     }
 }
 
 impl JjCommandSpec {
     fn new(args: &[&str], global_args: GlobalArgs, return_output: ReturnOutput) -> Self {
         Self {
-            args: args.iter().map(|a| a.to_string()).collect(),
+            args: args.iter().map(|a| (*a).to_string()).collect(),
             global_args,
             return_output,
             sync: true,
@@ -135,97 +193,101 @@ impl JjCommandSpec {
     // Literal repository paths must not be interpreted as jj fileset expressions
     fn file(mut self, path: Option<&str>) -> Self {
         if let Some(path) = path {
-            static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["\\]"#).unwrap());
-            let path = QUOTE.replace_all(path, r"\$0");
-            self.args.push(format!(r#"root-file:"{path}""#));
+            let escaped = path.replace('\\', r"\\").replace('"', r#"\""#);
+            self.args.push(format!(r#"root-file:"{escaped}""#));
         }
         self
     }
 
-    fn output(&self, output: Output) -> Result<String, JjCommandError> {
-        if !output.status.success() {
-            return Err(JjCommandError::new_failed(&output.stderr));
+    fn output(&self, result: CommandResult) -> Result<String, JjCommandError> {
+        if !result.success {
+            return Err(JjCommandError::new_failed(&result.stderr));
         }
-        let decode = |bytes| {
-            String::from_utf8(bytes)
-                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
-        };
         Ok(match self.return_output {
-            ReturnOutput::Combined => combine_output(decode(output.stdout), decode(output.stderr)),
-            ReturnOutput::Stdout => decode(output.stdout),
-            ReturnOutput::Stderr => decode(output.stderr),
+            ReturnOutput::Combined => combine_output(result.stdout, result.stderr),
+            ReturnOutput::Stdout => result.stdout,
+            ReturnOutput::Stderr => result.stderr,
         })
     }
 
-    pub fn command(&self, configs: &[&str]) -> Command {
-        let mut command = if self.use_caller_cwd {
-            jj_command(&self.global_args.repository, None)
-        } else {
-            self.global_args.workspace_command()
-        };
-        let args = [
-            "--color",
-            if self.color { "always" } else { "never" },
-            "--config",
-            r#"revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())'"#,
-            "--config",
-            "template-aliases.\"format_short_change_id(id)\"=format_short_id(id)",
-            "--config",
-            "template-aliases.\"format_short_id(id)\"=id.shortest(8)",
-            "--config",
-            r#"template-aliases."format_short_signature(signature)"="coalesce(signature.email(), email_placeholder)""#,
-            "--config",
-            r#"template-aliases."format_timestamp(timestamp)"='timestamp.local().format("%Y-%m-%d %H:%M:%S")'"#,
-            "--config",
-            r#"templates.log_node=
-                coalesce(
-                  if(!self, label("elided", "~")),
-                  label(
-                    separate(" ",
-                      if(current_working_copy, "working_copy"),
-                      if(immutable, "immutable"),
-                      if(conflict, "conflict"),
-                    ),
-                    coalesce(
-                      if(current_working_copy, "@"),
-                      if(root, "┴"),
-                      if(immutable, "●"),
-                      if(conflict, "⊗"),
-                      "○",
-                    )
-                  )
-                )
-            "#,
-        ];
-        command.args(args);
+    pub fn program(&self) -> &str {
+        "jj"
+    }
 
+    /// The short subcommand arguments shown in progress and command output headers
+    pub fn display_args(&self) -> &[String] {
+        &self.args
+    }
+
+    pub fn cwd(&self) -> &Path {
+        if self.use_caller_cwd {
+            &self.global_args.caller_cwd
+        } else {
+            Path::new(&*self.global_args.repository)
+        }
+    }
+
+    pub fn jj_config(&self) -> Option<&OsStr> {
+        if self.use_caller_cwd {
+            None
+        } else {
+            self.global_args.config.as_deref()
+        }
+    }
+
+    /// Full argument vector to pass to `jj`, including `--repository`, color, and `--config` flags
+    pub fn args(&self, configs: &[&str]) -> Vec<String> {
+        let mut argv = Vec::with_capacity(
+            4 + DEFAULT_CONFIGS.len() * 2 + configs.len() * 2 + self.args.len() + 1,
+        );
+        argv.push("--repository".into());
+        argv.push(self.global_args.repository.to_string());
+        argv.push("--color".into());
+        argv.push(if self.color { "always" } else { "never" }.into());
+        for config in DEFAULT_CONFIGS {
+            argv.push("--config".into());
+            argv.push((*config).into());
+        }
         if self.global_args.ignore_immutable {
-            command.arg("--ignore-immutable");
+            argv.push("--ignore-immutable".into());
         }
         for config in configs {
-            command.args(["--config", config]);
+            argv.push("--config".into());
+            argv.push((*config).into());
         }
-        command.args(&self.args);
+        argv.extend(self.args.iter().cloned());
+        argv
+    }
+
+    pub fn command(&self, configs: &[&str]) -> Command {
+        let mut command = Command::new(self.program());
+        if let Some(config) = self.jj_config() {
+            command.env("JJ_CONFIG", config);
+        }
+        #[cfg(test)]
+        crate::repository_tests::isolate(&mut command, Path::new(&*self.global_args.repository));
+        command.current_dir(self.cwd());
+        command.args(self.args(configs));
         command
     }
 }
 
 impl QueuedJjCommand {
-    pub fn run(
+    pub(crate) fn run(
         &self,
-        run_effect: impl FnOnce(Arc<JjEffect>) -> Result<Option<Output>>,
+        run_effect: impl FnOnce(Arc<JjEffect>) -> Result<Option<CommandResult>>,
     ) -> Result<Option<String>, JjCommandError> {
         match self {
             Self::Frontend(effect) => run_effect(effect.clone())
                 .map_err(JjCommandError::new_other)?
-                .map(|output| effect.spec().output(output))
+                .map(|result| effect.spec().output(result))
                 .transpose(),
             Self::NonInteractive(command) => command.run().map(Some),
         }
     }
 
     pub fn args(&self) -> &[String] {
-        &self.spec().args
+        self.spec().display_args()
     }
 
     pub fn sync(&self) -> bool {
@@ -253,7 +315,7 @@ impl From<JjCommand> for QueuedJjCommand {
 }
 
 impl JjEffect {
-    fn spec(&self) -> &JjCommandSpec {
+    pub fn spec(&self) -> &JjCommandSpec {
         match self {
             Self::View(spec) | Self::Interactive(spec) => spec,
         }
@@ -400,30 +462,36 @@ impl JjCommand {
             .command(&[])
             .output()
             .map_err(JjCommandError::new_other)?;
-        self.0.output(output)
+        self.0.output(CommandResult::from(output))
     }
 
     pub fn jj_log(revset: &str, global_args: GlobalArgs) -> Self {
-        let m = COMMIT_FIELD_MARKER;
+        let m = COMMIT_FIELD_MARKER_TEMPLATE;
+        let escape = |expr: &str| {
+            format!(r#"stringify({expr}).replace("\\", "\\\\").replace("{m}", "\\u")"#)
+        };
         let template = format!(
             r#"stringify(concat(
                 "{m}", change_id.shortest(8), if(divergent, "/" ++ change_offset),
                 "{m}", commit_id,
                 "{m}", if(current_working_copy, "Y", "N"),
-                "{m}", if(conflict, "Y", "N"),
                 "{m}", if(empty, "Y", "N"),
-                "{m}", if(root, "Y", "N"),
-                "{m}", working_copies,
-                "{m}", separate(" ",
-                    local_bookmarks.map(|b| b.name()).join(" "),
-                    remote_bookmarks.filter(|b| b.remote() != "git").map(|b| b.name() ++ "@" ++ b.remote()).join(" "),
-                ),
-                "{m}", tags.map(|t| t.name()).join(" "),
-                "{m}", coalesce(author.email(), ""),
-                "{m}", author.timestamp().local().format("%Y-%m-%d %H:%M:%S"),
-                "{m}", coalesce(description.first_line(), ""),
+                "{m}", if(stringify(builtin_log_compact).lines().len() > 1, "Y", "N"),
+                "{m}", {workspaces},
+                "{m}", {bookmarks},
+                "{m}", {tags},
+                "{m}", {description},
                 "{m}"
             )) ++ builtin_log_compact"#,
+            workspaces = escape("working_copies"),
+            bookmarks = escape(
+                r#"separate(" ",
+                    local_bookmarks.map(|b| b.name()).join(" "),
+                    remote_bookmarks.filter(|b| b.remote() != "git").map(|b| b.name() ++ "@" ++ b.remote()).join(" "),
+                )"#,
+            ),
+            tags = escape(r#"tags.map(|t| t.name()).join(" ")"#),
+            description = escape("description.first_line()"),
         );
         let args = [
             "log",
@@ -887,12 +955,11 @@ impl JjCommand {
             .map_err(JjCommandError::new_other)?;
 
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout)
-                .to_string()
-                .trim()
-                .to_string())
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {
-            Err(JjCommandError::new_failed(&output.stderr))
+            Err(JjCommandError::new_failed(&String::from_utf8_lossy(
+                &output.stderr,
+            )))
         }
     }
 
@@ -958,19 +1025,21 @@ impl JjCommand {
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_ensure_valid_repo(repository: &str) -> Result<String, JjCommandError> {
-        let output = jj_command(repository, None)
+    pub fn jj_ensure_valid_repo(
+        repository: &str,
+        caller_cwd: &Path,
+    ) -> Result<String, JjCommandError> {
+        let output = base_jj_command(repository, caller_cwd, None)
             .args(["workspace", "root", "--color", "always"])
             .output()
             .map_err(JjCommandError::new_other)?;
 
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout)
-                .to_string()
-                .trim()
-                .to_string())
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {
-            Err(JjCommandError::new_failed(&output.stderr))
+            Err(JjCommandError::new_failed(&String::from_utf8_lossy(
+                &output.stderr,
+            )))
         }
     }
 }
@@ -983,11 +1052,8 @@ pub enum JjCommandError {
 }
 
 impl JjCommandError {
-    fn new_failed(stderr: &[u8]) -> Self {
-        let stderr = ANSI
-            .replace_all(&String::from_utf8_lossy(stderr), "$1")
-            .trim()
-            .to_owned();
+    fn new_failed(stderr: &str) -> Self {
+        let stderr = ANSI.replace_all(stderr, "$1").trim().to_owned();
         if is_stale_workspace_error(&stderr) {
             Self::StaleWorkspace { stderr }
         } else {
@@ -1003,9 +1069,7 @@ impl JjCommandError {
 impl std::fmt::Display for JjCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Failed { stderr } | Self::StaleWorkspace { stderr } => {
-                write!(f, "{stderr}")
-            }
+            Self::Failed { stderr } | Self::StaleWorkspace { stderr } => write!(f, "{stderr}"),
             Self::Other { err } => err.fmt(f),
         }
     }

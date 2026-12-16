@@ -60,7 +60,9 @@ impl LogListState {
     }
 
     fn node_at(&self, line: usize) -> usize {
-        self.node_starts.partition_point(|&start| start <= line) - 1
+        self.node_starts
+            .partition_point(|&start| start <= line)
+            .saturating_sub(1)
     }
 
     pub fn first_visible(&self) -> (usize, usize) {

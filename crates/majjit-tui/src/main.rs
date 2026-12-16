@@ -44,10 +44,12 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    let caller_cwd = std::env::current_dir()?;
+    let repository = majjit_core::resolve_repository(&args.repository, &caller_cwd)?;
+    let operations = OperationMonitor::start(&repository)?;
     let mut terminal = Terminal::new()?;
-    let mut worker = Worker::start(args.repository, args.revisions)?;
+    let mut worker = Worker::start(repository, caller_cwd, args.revisions)?;
     let mut session = terminal.wait(&mut worker, None)?;
-    let operations = OperationMonitor::start(session.repository())?;
     let mut tui = Tui::new(session, terminal.query_color_palette().as_ref());
     while !tui.quit {
         terminal.draw(&mut tui)?;

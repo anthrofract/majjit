@@ -1,5 +1,5 @@
-use crate::{input::TextInput, log_list::LogListState, text, view::SelectionColors};
-use majjit_core::{CommandOutput, NodeId, Session, render};
+use crate::{help::Menu, input::TextInput, log_list::LogListState, text, view::SelectionColors};
+use majjit_core::{CommandOutput, NodeId, Session, command_tree::CommandTree, render};
 use ratatui::{layout::Position, text::Text};
 use std::{sync::Arc, time::Instant};
 use terminal_colorsaurus::ColorPalette;
@@ -13,8 +13,9 @@ pub struct Tui {
     pub running: bool,
     pub selection_colors: SelectionColors,
     pub log_list_state: LogListState,
+    pub command_tree: CommandTree,
     pub input: Option<TextInput>,
-    pub menu: Option<Text<'static>>,
+    pub menu: Option<Menu>,
     /// The session's info, rendered when it changes
     info: Option<Text<'static>>,
     pub last_left_click: Option<(Position, Instant)>,
@@ -32,6 +33,7 @@ impl Tui {
             saved: None,
             running: false,
             log_list_state: LogListState::default(),
+            command_tree: CommandTree::new(),
             input: None,
             menu: None,
             info: None,
@@ -43,7 +45,7 @@ impl Tui {
     }
 
     pub fn info_list(&self) -> Option<&Text<'static>> {
-        self.menu.as_ref().or(self.info.as_ref())
+        self.menu.as_ref().map(Menu::text).or(self.info.as_ref())
     }
 
     pub fn sync(&mut self, session: &mut Session, scrolled: bool) {
@@ -63,11 +65,16 @@ impl Tui {
         if changes.selection_changed && !scrolled {
             self.log_list_state.reveal_selection(self.selected.as_ref());
         }
-        if changes.cleared || self.info.is_some() || session.prompt().is_some() {
+        if changes.cleared {
+            self.command_tree.clear();
+            self.menu = None;
+        } else if self.info.is_some() || session.prompt().is_some() {
             self.menu = None;
         }
         if let Some(prompt) = session.prompt() {
-            self.input.get_or_insert_with(|| TextInput::new(prompt));
+            if self.input.as_ref().map(TextInput::prompt_id) != Some(prompt.id) {
+                self.input = Some(TextInput::new(prompt));
+            }
         } else {
             self.input = None;
         }

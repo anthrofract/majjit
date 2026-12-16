@@ -1,14 +1,23 @@
 use anyhow::{Result, anyhow, bail};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PromptId(pub(crate) u64);
+
 pub struct Prompt {
+    pub id: PromptId,
     pub title: &'static str,
     pub kind: PromptKind,
 }
 
 pub enum PromptKind {
-    Text { initial: String },
-    Select { candidates: Arc<[Candidate]> },
+    Text {
+        initial: String,
+    },
+    Select {
+        candidates: Arc<[Candidate]>,
+        allow_custom: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,7 +43,13 @@ pub enum Answer {
 impl Prompt {
     pub(crate) fn resolve(self, answer: Answer) -> Result<Option<String>> {
         match (self.kind, answer) {
-            (PromptKind::Text { .. }, Answer::Text(text)) => {
+            (
+                PromptKind::Text { .. }
+                | PromptKind::Select {
+                    allow_custom: true, ..
+                },
+                Answer::Text(text),
+            ) => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     Ok(None)
@@ -44,7 +59,7 @@ impl Prompt {
                     Ok(Some(trimmed.to_owned()))
                 }
             }
-            (PromptKind::Select { candidates }, Answer::Choice(index)) => {
+            (PromptKind::Select { candidates, .. }, Answer::Choice(index)) => {
                 let choice = candidates
                     .get(index)
                     .ok_or_else(|| anyhow!("Invalid choice for {}", self.title))?;

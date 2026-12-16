@@ -1,5 +1,5 @@
 use crate::shell_out::{GlobalArgs, JjCommand, strip_ansi};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use indexmap::IndexMap;
 use regex::Regex;
 use std::{
@@ -38,16 +38,25 @@ impl JjLog {
         Ok(())
     }
 
-    fn restore_folds(&self, tree: &mut LogTree, global_args: &GlobalArgs) -> Result<()> {
-        let changes: HashMap<_, _> = self.commits().map(|c| (c.change_id.as_str(), c)).collect();
-        for (entry, item) in tree {
+    fn restore_folds(&mut self, tree: &mut LogTree, global_args: &GlobalArgs) -> Result<()> {
+        let old_by_change: HashMap<&str, &Commit> = self
+            .commits()
+            .map(|commit| (commit.change_id.as_str(), commit))
+            .collect();
+
+        // Perform all fallible diff reloads while keeping `self.log_tree` intact
+        for (entry, item) in tree.iter_mut() {
             let CommitOrText::Commit(commit) = item else {
                 continue;
             };
-            let previous = match self.log_tree.get(entry) {
-                Some(CommitOrText::Commit(old)) => Some(old),
-                _ => changes.get(commit.change_id.as_str()).copied(),
-            };
+            if let Some(CommitOrText::Commit(old)) = self.log_tree.get(entry) {
+                let new_working_copy = commit.current_working_copy && !old.current_working_copy;
+                if !old.loaded && new_working_copy {
+                    commit.toggle_fold(global_args)?;
+                }
+                continue;
+            }
+            let previous = old_by_change.get(commit.change_id.as_str()).copied();
             let new_working_copy = commit.current_working_copy
                 && !previous.is_some_and(|old| old.current_working_copy);
             if !new_working_copy && !previous.is_some_and(|old| old.unfolded) {
@@ -57,16 +66,29 @@ impl JjLog {
             let Some(old) = previous.filter(|old| old.unfolded) else {
                 continue;
             };
+            let commit_id = commit.commit_id.clone();
             for (path, file) in &mut commit.file_diffs {
-                let Some(old_file) = old.file_diffs.get(path).filter(|file| file.unfolded) else {
-                    continue;
-                };
-                file.toggle_fold(global_args)?;
-                if old.commit_id == commit.commit_id {
-                    for (hunk, old_hunk) in file.diff_hunks.iter_mut().zip(&old_file.diff_hunks) {
-                        hunk.unfolded = old_hunk.unfolded;
-                    }
+                if old.file_diffs.get(path).is_some_and(|file| file.unfolded) {
+                    file.toggle_fold(global_args, &commit_id)?;
                 }
+            }
+        }
+
+        // All subprocesses succeeded; move cached diffs for unchanged commits
+        let mut old_tree = std::mem::take(&mut self.log_tree);
+        for (entry, item) in tree.iter_mut() {
+            let CommitOrText::Commit(commit) = item else {
+                continue;
+            };
+            let Some(CommitOrText::Commit(old)) = old_tree.swap_remove(entry) else {
+                continue;
+            };
+            if old.loaded {
+                let new_working_copy = commit.current_working_copy && !old.current_working_copy;
+                commit.file_diffs = old.file_diffs;
+                commit.diff_stat = old.diff_stat;
+                commit.loaded = true;
+                commit.unfolded = old.unfolded || new_working_copy;
             }
         }
         Ok(())
@@ -144,6 +166,49 @@ impl JjLog {
         }
     }
 
+    /// Returns true if folding or expanding `id` requires no `jj` subprocess calls
+    pub fn is_loaded(&self, id: &NodeId) -> bool {
+        let Some(CommitOrText::Commit(commit)) = self.log_tree.get(&id.entry) else {
+            return true;
+        };
+        match &id.child {
+            Child::Root => commit.loaded,
+            Child::File(path) => commit.file_diffs.get(path).is_none_or(|file| file.loaded),
+            Child::Hunk(..) | Child::Line(..) => true,
+        }
+    }
+
+    /// Best source line number associated with a hunk or diff line node
+    pub fn line_number(&self, id: &NodeId) -> Option<u32> {
+        let CommitOrText::Commit(commit) = self.log_tree.get(&id.entry)? else {
+            return None;
+        };
+        match &id.child {
+            Child::Root | Child::File(_) => None,
+            Child::Hunk(path, index) => {
+                let hunk = commit.file_diffs.get(path)?.diff_hunks.get(*index)?;
+                (hunk.new_start != 0)
+                    .then_some(hunk.new_start)
+                    .or((hunk.old_start != 0).then_some(hunk.old_start))
+            }
+            Child::Line(path, hunk, line) => {
+                let line = commit
+                    .file_diffs
+                    .get(path)?
+                    .diff_hunks
+                    .get(*hunk)?
+                    .diff_hunk_lines
+                    .get(*line)?;
+                match line {
+                    DiffHunkLine::Text {
+                        old_line, new_line, ..
+                    } => new_line.or(*old_line),
+                    DiffHunkLine::Divider => None,
+                }
+            }
+        }
+    }
+
     pub fn get_tree_commit(&self, id: &NodeId) -> Option<&Commit> {
         match self.log_tree.get(&id.entry)? {
             CommitOrText::Commit(commit) => Some(commit),
@@ -186,14 +251,27 @@ impl JjLog {
     }
 
     pub fn toggle_fold(&mut self, global_args: &GlobalArgs, id: &NodeId) -> Result<()> {
-        let CommitOrText::Commit(commit) = &mut self.log_tree[&id.entry] else {
+        let Some(CommitOrText::Commit(commit)) = self.log_tree.get_mut(&id.entry) else {
             return Ok(());
         };
+        let commit_id = commit.commit_id.clone();
         match &id.child {
             Child::Root => commit.toggle_fold(global_args),
-            Child::File(path) => commit.file_diffs[path].toggle_fold(global_args),
+            Child::File(path) => {
+                if let Some(file) = commit.file_diffs.get_mut(path) {
+                    file.toggle_fold(global_args, &commit_id)?;
+                }
+                Ok(())
+            }
             Child::Hunk(path, hunk) | Child::Line(path, hunk, _) => {
-                commit.file_diffs[path].diff_hunks[*hunk].toggle_fold(global_args)
+                if let Some(hunk) = commit
+                    .file_diffs
+                    .get_mut(path)
+                    .and_then(|file| file.diff_hunks.get_mut(*hunk))
+                {
+                    hunk.toggle_fold();
+                }
+                Ok(())
             }
         }
     }
@@ -203,9 +281,10 @@ impl JjLog {
         global_args: &GlobalArgs,
         id: &NodeId,
     ) -> Result<(bool, Option<NodeId>)> {
-        let CommitOrText::Commit(commit) = &mut self.log_tree[&id.entry] else {
+        let Some(CommitOrText::Commit(commit)) = self.log_tree.get_mut(&id.entry) else {
             return Ok((false, None));
         };
+        let commit_id = commit.commit_id.clone();
         let (expanded, child) = match &id.child {
             Child::Root => {
                 let expanded = commit.expand(global_args)?;
@@ -218,8 +297,10 @@ impl JjLog {
                 )
             }
             Child::File(path) => {
-                let file = &mut commit.file_diffs[path];
-                let expanded = file.expand(global_args)?;
+                let Some(file) = commit.file_diffs.get_mut(path) else {
+                    return Ok((false, None));
+                };
+                let expanded = file.expand(global_args, &commit_id)?;
                 (
                     expanded,
                     file.diff_hunks
@@ -228,8 +309,14 @@ impl JjLog {
                 )
             }
             Child::Hunk(path, index) => {
-                let hunk = &mut commit.file_diffs[path].diff_hunks[*index];
-                let expanded = hunk.expand(global_args)?;
+                let Some(hunk) = commit
+                    .file_diffs
+                    .get_mut(path)
+                    .and_then(|file| file.diff_hunks.get_mut(*index))
+                else {
+                    return Ok((false, None));
+                };
+                let expanded = hunk.expand();
                 (
                     expanded,
                     hunk.diff_hunk_lines
@@ -240,19 +327,6 @@ impl JjLog {
             Child::Line(..) => (false, None),
         };
         Ok((expanded, child.map(|child| id.with_child(child))))
-    }
-}
-
-trait Foldable {
-    fn is_folded(&self) -> bool;
-    fn toggle_fold(&mut self, global_args: &GlobalArgs) -> Result<()>;
-
-    fn expand(&mut self, global_args: &GlobalArgs) -> Result<bool> {
-        let folded = self.is_folded();
-        if folded {
-            self.toggle_fold(global_args)?;
-        }
-        Ok(folded)
     }
 }
 
@@ -279,7 +353,7 @@ impl CommitOrText {
         let mut after = None;
         let mut ordinal = 0;
         while let Some(line1) = lines.next() {
-            if !line1.contains(COMMIT_FIELD_MARKER) {
+            let Some((gutter, fields, header)) = try_split_line1(line1) else {
                 let id = EntryId::Info {
                     after: after.clone(),
                     ordinal,
@@ -287,9 +361,10 @@ impl CommitOrText {
                 entries.insert(id, Self::InfoText(line1.to_owned()));
                 ordinal += 1;
                 continue;
-            }
-            let line2 = lines.next_if(|next| !next.contains(COMMIT_FIELD_MARKER));
-            let commit = Commit::new(line1, line2)?;
+            };
+            // Consume line 2 unconditionally when the template emitted one so user text is never scanned for markers
+            let line2 = (fields[4] == "Y").then(|| lines.next()).flatten();
+            let commit = Commit::from_parts(gutter, fields, header, line2);
             after = Some(commit.commit_id.clone());
             ordinal = 0;
             entries.insert(
@@ -325,10 +400,6 @@ pub struct Commit {
     pub bookmarks: Vec<String>,
     pub tags: Vec<String>,
     pub description_first_line: Option<String>,
-    _has_conflict: bool,
-    _is_root: bool,
-    _email: String,
-    _timestamp: String,
     gutter: String,
     header: String,
     description_gutter: String,
@@ -339,111 +410,19 @@ pub struct Commit {
     file_diffs: Files,
 }
 
-/// Marker delimiting structured fields in our custom `jj log` template
-/// output. Emitted via `stringify(...)` so it never carries ANSI styling.
-pub const COMMIT_FIELD_MARKER: &str = "_MAJJIT_";
+/// ASCII Unit Separator delimiting structured fields in our custom `jj log` template output.
+/// Emitted via `stringify(...)` so it never carries ANSI styling or collides with commit text.
+pub const COMMIT_FIELD_MARKER: &str = "\x1f";
+pub(crate) const COMMIT_FIELD_MARKER_TEMPLATE: &str = r"\x1f";
 
 /// Number of structured fields between the leading and trailing markers.
-const COMMIT_NUM_FIELDS: usize = 12;
+const COMMIT_NUM_FIELDS: usize = 9;
 
 impl Commit {
     pub fn id(&self) -> NodeId {
         NodeId::commit(self.commit_id.clone())
     }
 
-    fn new(line1: &str, line2: Option<&str>) -> Result<Self> {
-        let (gutter, fields, header) = split_line1(line1)?;
-        let [
-            change_id,
-            commit_id,
-            current_working_copy,
-            has_conflict,
-            empty,
-            is_root,
-            workspaces,
-            bookmarks,
-            tags,
-            email,
-            timestamp,
-            description,
-        ] = fields;
-
-        let (description_gutter, body) = split_line2_gutter(line2.unwrap_or_default());
-
-        Ok(Commit {
-            change_id,
-            commit_id: commit_id.into(),
-            current_working_copy: current_working_copy == "Y",
-            _has_conflict: has_conflict == "Y",
-            _is_root: is_root == "Y",
-            description_first_line: Some(description).filter(|s| !s.is_empty()),
-            _email: email,
-            _timestamp: timestamp,
-            workspaces: workspaces.split_whitespace().map(str::to_string).collect(),
-            bookmarks: bookmarks.split_whitespace().map(str::to_string).collect(),
-            tags: tags.split_whitespace().map(str::to_string).collect(),
-            gutter,
-            header,
-            description_gutter,
-            description: body,
-            unfolded: false,
-            loaded: empty == "Y",
-            diff_stat: DiffStat::default(),
-            file_diffs: Files::new(),
-        })
-    }
-}
-
-/// Slice line 1 into gutter, metadata and header using the
-/// `COMMIT_FIELD_MARKER` markers. The gutter strips jj's standard `  `
-/// separator but keeps any extra alignment padding.
-fn split_line1(line1: &str) -> Result<(String, [String; COMMIT_NUM_FIELDS], String)> {
-    let first_marker = line1.find(COMMIT_FIELD_MARKER).ok_or_else(|| {
-        anyhow!("Commit line 1 missing leading {COMMIT_FIELD_MARKER} marker: {line1:?}")
-    })?;
-    let last_marker = line1.rfind(COMMIT_FIELD_MARKER).ok_or_else(|| {
-        anyhow!("Commit line 1 missing trailing {COMMIT_FIELD_MARKER} marker: {line1:?}")
-    })?;
-    if first_marker == last_marker {
-        bail!("Commit line 1 has only one {COMMIT_FIELD_MARKER} marker: {line1:?}");
-    }
-
-    let raw_gutter = &line1[..first_marker];
-    let gutter = raw_gutter
-        .strip_suffix("  ")
-        .unwrap_or(raw_gutter)
-        .to_owned();
-    let end = last_marker + COMMIT_FIELD_MARKER.len();
-    let header = line1[end..].to_owned();
-    let marker_block_clean = strip_ansi(&line1[first_marker..end]);
-
-    // Split yields `["", f1, ..., fN, ""]`; trim the empty bookends.
-    let parts: Vec<&str> = marker_block_clean.split(COMMIT_FIELD_MARKER).collect();
-    let fields: [&str; COMMIT_NUM_FIELDS] = parts
-        .get(1..=COMMIT_NUM_FIELDS)
-        .filter(|_| parts.len() == COMMIT_NUM_FIELDS + 2)
-        .and_then(|fields| fields.as_array())
-        .copied()
-        .ok_or_else(|| {
-            anyhow!(
-                "Commit marker block has {} fields, expected {}: {marker_block_clean:?}",
-                parts.len().saturating_sub(2),
-                COMMIT_NUM_FIELDS,
-            )
-        })?;
-    let fields = fields.map(str::to_string);
-
-    Ok((gutter, fields, header))
-}
-
-fn split_line2_gutter(line2_ansi: &str) -> (String, String) {
-    static GUTTER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^((?:(?:\x1b\[[0-9;]*m)*[ │├┤┬┴╭╮╯╰─┼])*)(.*)").unwrap());
-    let caps = GUTTER.captures(line2_ansi).unwrap();
-    (caps[1].to_owned(), caps[2].to_owned())
-}
-
-impl Foldable for Commit {
     fn is_folded(&self) -> bool {
         !self.unfolded
     }
@@ -456,11 +435,121 @@ impl Foldable for Commit {
         self.unfolded = !self.unfolded;
         Ok(())
     }
+
+    fn expand(&mut self, global_args: &GlobalArgs) -> Result<bool> {
+        let folded = self.is_folded();
+        if folded {
+            self.toggle_fold(global_args)?;
+        }
+        Ok(folded)
+    }
+
+    fn from_parts(
+        gutter: String,
+        fields: [String; COMMIT_NUM_FIELDS],
+        header: String,
+        line2: Option<&str>,
+    ) -> Self {
+        let [
+            change_id,
+            commit_id,
+            current_working_copy,
+            empty,
+            _has_body_line,
+            workspaces,
+            bookmarks,
+            tags,
+            description,
+        ] = fields;
+
+        let (description_gutter, body) = split_line2_gutter(line2.unwrap_or_default());
+
+        Commit {
+            change_id,
+            commit_id: commit_id.into(),
+            current_working_copy: current_working_copy == "Y",
+            description_first_line: Some(description).filter(|s| !s.is_empty()),
+            workspaces: workspaces.split_whitespace().map(str::to_string).collect(),
+            bookmarks: bookmarks.split_whitespace().map(str::to_string).collect(),
+            tags: tags.split_whitespace().map(str::to_string).collect(),
+            gutter,
+            header,
+            description_gutter,
+            description: body,
+            unfolded: false,
+            loaded: empty == "Y",
+            diff_stat: DiffStat::default(),
+            file_diffs: Files::new(),
+        }
+    }
+}
+
+/// Slice line 1 into gutter, metadata and header using the
+/// `COMMIT_FIELD_MARKER` markers. The gutter strips jj's standard `  `
+/// separator but keeps any extra alignment padding.
+fn try_split_line1(line1: &str) -> Option<(String, [String; COMMIT_NUM_FIELDS], String)> {
+    let first_marker = line1.find(COMMIT_FIELD_MARKER)?;
+    let raw_gutter = &line1[..first_marker];
+    let gutter = raw_gutter
+        .strip_suffix("  ")
+        .unwrap_or(raw_gutter)
+        .to_owned();
+
+    let mut rest = &line1[first_marker + COMMIT_FIELD_MARKER.len()..];
+    let mut fields = Vec::with_capacity(COMMIT_NUM_FIELDS);
+    for _ in 0..COMMIT_NUM_FIELDS {
+        let (field, next) = rest.split_once(COMMIT_FIELD_MARKER)?;
+        fields.push(unescape_field(&strip_ansi(field)));
+        rest = next;
+    }
+    let fields: [String; COMMIT_NUM_FIELDS] = fields.try_into().ok()?;
+    let commit_id = &fields[1];
+    let is_flag = |s: &str| s == "Y" || s == "N";
+    if commit_id.is_empty()
+        || !commit_id.bytes().all(|b| b.is_ascii_hexdigit())
+        || !is_flag(&fields[2])
+        || !is_flag(&fields[3])
+        || !is_flag(&fields[4])
+    {
+        return None;
+    }
+
+    Some((gutter, fields, rest.to_owned()))
+}
+
+fn unescape_field(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('u') => out.push('\x1f'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn split_line2_gutter(line2_ansi: &str) -> (String, String) {
+    static GUTTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^((?:(?:\x1b\[[0-9;]*m)*[ │├┤┬┴╭╮╯╰─┼])*)(.*)").unwrap());
+    let caps = GUTTER.captures(line2_ansi).unwrap();
+    (caps[1].to_owned(), caps[2].to_owned())
 }
 
 #[derive(Debug)]
 pub struct FileDiff {
-    commit_id: String,
     pub path: Arc<str>,
     status: FileStatus,
     display_path: String,
@@ -471,6 +560,27 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
+    fn is_folded(&self) -> bool {
+        !self.unfolded
+    }
+
+    fn toggle_fold(&mut self, global_args: &GlobalArgs, commit_id: &str) -> Result<()> {
+        if !self.loaded {
+            self.diff_hunks = DiffHunk::load_all(global_args, commit_id, &self.path)?;
+            self.loaded = true;
+        }
+        self.unfolded = !self.unfolded;
+        Ok(())
+    }
+
+    fn expand(&mut self, global_args: &GlobalArgs, commit_id: &str) -> Result<bool> {
+        let folded = self.is_folded();
+        if folded {
+            self.toggle_fold(global_args, commit_id)?;
+        }
+        Ok(folded)
+    }
+
     fn visible_nodes<'a>(&'a self, entry: &'a EntryId) -> impl Iterator<Item = VisibleNode<'a>> {
         let id = move |child| NodeId {
             entry: entry.clone(),
@@ -529,13 +639,7 @@ impl FileDiff {
         std::iter::once(file).chain(hunks)
     }
 
-    fn new(
-        commit_id: &str,
-        status: &str,
-        path: &str,
-        display_path: &str,
-        diff_stat: DiffStat,
-    ) -> Result<Self> {
+    fn new(status: &str, path: &str, display_path: &str, diff_stat: DiffStat) -> Result<Self> {
         let status = match status {
             "M" => FileStatus::Modified,
             "A" => FileStatus::Added,
@@ -545,7 +649,6 @@ impl FileDiff {
             _ => bail!("Unknown file diff status: {status}"),
         };
         Ok(Self {
-            commit_id: commit_id.to_string(),
             path: path.into(),
             status,
             display_path: display_path.to_string(),
@@ -577,26 +680,10 @@ impl FileDiff {
             };
             total.lines_added += diff_stat.lines_added;
             total.lines_deleted += diff_stat.lines_deleted;
-            let file = Self::new(commit_id, status, path, display_path, diff_stat)?;
+            let file = Self::new(status, path, display_path, diff_stat)?;
             file_diffs.insert(file.path.clone(), file);
         }
         Ok((file_diffs, total))
-    }
-}
-
-impl Foldable for FileDiff {
-    fn is_folded(&self) -> bool {
-        !self.unfolded
-    }
-
-    fn toggle_fold(&mut self, global_args: &GlobalArgs) -> Result<()> {
-        if !self.loaded {
-            let diff_hunks = DiffHunk::load_all(global_args, &self.commit_id, &self.path)?;
-            self.diff_hunks = diff_hunks;
-            self.loaded = true;
-        }
-        self.unfolded = !self.unfolded;
-        Ok(())
     }
 }
 
@@ -649,6 +736,20 @@ impl DiffHunk {
         }
     }
 
+    fn is_folded(&self) -> bool {
+        !self.unfolded
+    }
+
+    fn toggle_fold(&mut self) {
+        self.unfolded = !self.unfolded;
+    }
+
+    fn expand(&mut self) -> bool {
+        let folded = self.is_folded();
+        self.unfolded = true;
+        folded
+    }
+
     /// Line numbers start at 1, so a zero start marks a side without lines
     fn push(&mut self, text: &str, old_line: Option<u32>, new_line: Option<u32>) {
         for (line, start, end) in [
@@ -692,16 +793,5 @@ impl DiffHunk {
             last.diff_hunk_lines.push(DiffHunkLine::Divider);
         }
         Ok(hunks)
-    }
-}
-
-impl Foldable for DiffHunk {
-    fn is_folded(&self) -> bool {
-        !self.unfolded
-    }
-
-    fn toggle_fold(&mut self, _global_args: &GlobalArgs) -> Result<()> {
-        self.unfolded = !self.unfolded;
-        Ok(())
     }
 }

@@ -1,15 +1,12 @@
 use super::{CommandOutput, FileToOpen, Info, Session, fixture};
 use crate::{
-    NodeId, NodeKind,
-    command::{Command, SquashMode},
-    prompt::Answer,
+    CommandResult, NodeId, NodeKind,
+    command::{Command, SquashMode, ViewMode},
+    prompt::{Answer, PromptKind},
     shell_out::JjEffect,
 };
 use anyhow::Result;
-use std::{
-    path::Path,
-    process::{ExitStatus, Output},
-};
+use std::path::Path;
 
 fn dispatch(session: &mut Session, command: Command) -> Result<()> {
     session.dispatch(command, |_| panic!("Unexpected file open"))
@@ -47,7 +44,7 @@ fn folding_a_saved_file_does_not_move_its_highlight_to_the_next_row() -> Result<
     let commit = session.selected().unwrap().clone();
     session.move_in()?;
     let file = session.selected().unwrap().clone();
-    session.save_selection()?;
+    session.save_selection();
     session.move_out()?;
 
     let highlighted: Vec<_> = session
@@ -73,7 +70,7 @@ fn a_picker_target_survives_expansion_above_it() -> Result<()> {
     let mut session = fixture()?;
     session.toggle_current_fold()?;
     session.select_in_revset();
-    let crate::prompt::PromptKind::Select { candidates } = &session.prompt().unwrap().kind else {
+    let PromptKind::Select { candidates, .. } = &session.prompt().unwrap().kind else {
         panic!("Expected revision choices");
     };
     let root = candidates
@@ -88,11 +85,14 @@ fn a_picker_target_survives_expansion_above_it() -> Result<()> {
 }
 
 #[test]
-fn named_workspace_keeps_the_first_answer_while_asking_for_the_path() -> Result<()> {
+fn named_workspace_keeps_the_first_answer_and_advances_prompt_id() -> Result<()> {
     let mut model = fixture()?;
-    model.jj_workspace_add_named()?;
+    model.jj_workspace_add_named();
+    let first_id = model.prompt().unwrap().id;
     model.submit_prompt(Some(Answer::Text("  feature  ".into())))?;
-    assert_eq!(model.prompt().unwrap().title, "Workspace path");
+    let second = model.prompt().unwrap();
+    assert_eq!(second.title, "Workspace path");
+    assert_ne!(second.id, first_id);
     assert!(model.queued_jj_commands.is_empty());
 
     model.submit_prompt(Some(Answer::Text("../work".into())))?;
@@ -125,14 +125,14 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
             Ok(())
         },
         |effect| {
-            let output = match effect.as_ref() {
+            let stderr = match effect.as_ref() {
                 JjEffect::Interactive(_) => description,
                 JjEffect::View(_) => status,
             };
-            Ok(Some(Output {
-                status: ExitStatus::default(),
-                stdout: Vec::new(),
-                stderr: output.as_bytes().to_vec(),
+            Ok(Some(CommandResult {
+                success: true,
+                stdout: String::new(),
+                stderr: stderr.into(),
             }))
         },
     )?;
@@ -186,6 +186,27 @@ fn a_saved_file_is_squashed_into_another_revision_after_folding() -> Result<()> 
 }
 
 #[test]
+fn view_from_selection_to_destination_preserves_saved_file_path() -> Result<()> {
+    let mut session = fixture()?;
+    dispatch(&mut session, Command::MoveIn)?;
+    dispatch(&mut session, Command::SaveSelection)?;
+    let root = first_visible(&session, |id| id.commit_id() == Some("00000000"));
+    session.select(root);
+
+    dispatch(
+        &mut session,
+        Command::View {
+            mode: ViewMode::FromSelectionToDestination,
+        },
+    )?;
+    assert_eq!(
+        queued_command(&session),
+        r#"diff --from qpzmwktr --to zzzzzzzz root-file:"src/new.rs""#
+    );
+    Ok(())
+}
+
+#[test]
 fn cancelling_the_second_workspace_prompt_queues_nothing() -> Result<()> {
     let mut session = fixture()?;
     dispatch(&mut session, Command::WorkspaceAddNamed)?;
@@ -217,12 +238,8 @@ fn cancelling_an_effect_skips_the_rest_of_the_queue() -> Result<()> {
     Ok(())
 }
 
-// Constructing a failed exit status needs a platform extension
-#[cfg(unix)]
 #[test]
 fn a_failed_command_drops_the_rest_of_the_queue_and_shows_its_error() -> Result<()> {
-    use std::os::unix::process::ExitStatusExt;
-
     let mut model = fixture()?;
     model.queue_jj_commands(vec![
         JjEffect::jj_describe("qpzmwktr", model.global_args.clone()).into(),
@@ -231,10 +248,10 @@ fn a_failed_command_drops_the_rest_of_the_queue_and_shows_its_error() -> Result<
     model.process_jj_command_queue(
         |_, _| Ok(()),
         |_| {
-            Ok(Some(Output {
-                status: ExitStatus::from_raw(1 << 8),
-                stdout: Vec::new(),
-                stderr: b"Error: Commit abc12345 is immutable\n".to_vec(),
+            Ok(Some(CommandResult {
+                success: false,
+                stdout: String::new(),
+                stderr: "Error: Commit abc12345 is immutable\n".into(),
             }))
         },
     )?;
@@ -251,7 +268,7 @@ fn a_failed_command_drops_the_rest_of_the_queue_and_shows_its_error() -> Result<
 }
 
 #[test]
-fn a_diff_line_in_the_working_copy_acts_on_its_file() -> Result<()> {
+fn a_diff_line_in_the_working_copy_opens_at_its_line_number() -> Result<()> {
     let mut session = fixture()?;
     let line = first_visible(&session, |id| id.kind() == NodeKind::Line);
     session.select(line);
@@ -261,13 +278,16 @@ fn a_diff_line_in_the_working_copy_acts_on_its_file() -> Result<()> {
 
     let mut opened = None;
     session.dispatch(Command::Open, |file| {
-        let FileToOpen::WorkingCopy(path) = file else {
+        let FileToOpen::WorkingCopy { path, line } = file else {
             panic!("Expected the working copy file");
         };
-        opened = Some(path);
+        opened = Some((path, line));
         Ok(Some(()))
     })?;
-    assert_eq!(opened, Some(Path::new("demo").join("src/new.rs")));
+    assert_eq!(
+        opened,
+        Some((Path::new("demo").join("src/new.rs"), Some(10)))
+    );
     assert!(matches!(
         session.info(),
         Some(Info::Message(message)) if message == "Opened src/new.rs"
@@ -296,5 +316,38 @@ fn a_prompt_acts_on_the_revision_selected_when_it_opened() -> Result<()> {
         session.submit_prompt(Some(Answer::Text(answer.into())))?;
         assert_eq!(queued_command(&session), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn local_dispatch_handles_loaded_navigation_and_custom_revset_pickers() -> Result<()> {
+    let mut session = fixture()?;
+    // Loaded commit/file navigation runs locally without queueing on the worker
+    for command in [Command::MoveIn, Command::SaveSelection, Command::MoveOut] {
+        assert!(session.is_local(&command));
+        session.dispatch_local(command)?;
+    }
+
+    // Prompts and I/O commands stay on the worker path
+    assert!(!session.is_local(&Command::EditTarget));
+    assert!(!session.is_local(&Command::Refresh));
+
+    // Custom revset answers work on Select prompts with allow_custom
+    dispatch(&mut session, Command::EditTarget)?;
+    let PromptKind::Select {
+        candidates,
+        allow_custom,
+    } = &session.prompt().unwrap().kind
+    else {
+        panic!("Expected select prompt");
+    };
+    assert!(allow_custom);
+    assert!(
+        candidates
+            .windows(2)
+            .all(|pair| pair[0].display <= pair[1].display)
+    );
+    session.submit_prompt(Some(Answer::Text("@--".into())))?;
+    assert_eq!(queued_command(&session), "edit @--");
     Ok(())
 }

@@ -8,14 +8,14 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use majjit_core::{FileToOpen, JjEffect, Session, Worker, WorkerEvent};
+use majjit_core::{CommandResult, FileToOpen, JjEffect, Session, Worker, WorkerEvent};
 use ratatui::backend::CrosstermBackend;
 use std::{
     env,
     io::{Stdout, stdout},
     panic,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Stdio},
     time::Duration,
 };
 use terminal_colorsaurus::{ColorPalette, QueryOptions};
@@ -50,10 +50,12 @@ impl Terminal {
     ) -> Result<&'a mut Session> {
         loop {
             let event = worker.wait_timeout(Duration::from_millis(80))?;
-            // Input typed while waiting, or meant for an editor or pager, is discarded
+            // Discard input pressed while the worker is busy, but redraw on resize
             let mut redraw = false;
             while event::poll(Duration::ZERO)? {
-                redraw |= matches!(event::read()?, event::Event::Resize(..));
+                if matches!(event::read()?, event::Event::Resize(..)) {
+                    redraw = true;
+                }
             }
             match event {
                 Some(WorkerEvent::Ready) => {
@@ -85,12 +87,13 @@ impl Terminal {
 
     fn open_file(file: FileToOpen) -> Result<()> {
         match file {
-            FileToOpen::WorkingCopy(path) => Self::open_in_editor(&path),
+            FileToOpen::WorkingCopy { path, .. } => Self::open_in_editor(&path),
             FileToOpen::Revision {
                 path,
                 change_id,
                 commit_id,
                 contents,
+                ..
             } => {
                 let temp_dir = tempfile::Builder::new()
                     .prefix(&format!("majjit-{change_id}-{commit_id}-"))
@@ -105,17 +108,14 @@ impl Terminal {
         }
     }
 
-    fn run_jj(effect: &JjEffect) -> Result<Output> {
-        let spec = match effect {
-            JjEffect::View(spec) | JjEffect::Interactive(spec) => spec,
-        };
-        let mut command = spec.command(&[
+    fn run_jj(effect: &JjEffect) -> Result<CommandResult> {
+        let mut command = effect.spec().command(&[
             "ui.pager=:builtin",
             "ui.diff-editor=:builtin",
             "ui.streampager.interface=full-screen-clear-output",
         ]);
         command.stdin(Stdio::inherit()).stdout(Stdio::inherit());
-        Ok(command.output()?)
+        Ok(CommandResult::from(command.output()?))
     }
 
     fn open_in_editor(path: &Path) -> Result<()> {
@@ -161,7 +161,7 @@ impl Drop for Terminal {
 }
 
 fn leave_terminal() -> std::io::Result<()> {
-    // Do not short-circuit: even a broken output stream must not leave raw mode on.
+    // Do not short-circuit: even a broken output stream must not leave raw mode on
     let cursor = execute!(stdout(), Show);
     let mouse = execute!(stdout(), DisableMouseCapture);
     let paste = execute!(stdout(), DisableBracketedPaste);

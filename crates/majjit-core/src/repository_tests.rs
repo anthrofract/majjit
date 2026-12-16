@@ -1,6 +1,6 @@
 use crate::{
-    CommandOutput, FileToOpen, Info, JjEffect, NodeKind, Reply, Request, Session, Worker,
-    WorkerEvent,
+    CommandOutput, CommandResult, FileToOpen, Info, JjEffect, NodeKind, OperationMonitor, Reply,
+    Request, Session, Worker, WorkerEvent,
     command::{Command, RestoreMode, SetRevsetMode, ViewMode},
     prompt::{Answer, PromptKind},
 };
@@ -8,8 +8,12 @@ use anyhow::{Result, anyhow, bail, ensure};
 use std::{
     env, fs,
     path::Path,
-    process::{Command as Process, Output},
-    sync::{Arc, mpsc},
+    process::Command as Process,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -47,7 +51,11 @@ fn jj(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn session(repo: &Path) -> Result<Session> {
-    Session::new(repo.to_str().unwrap(), "::@".into())
+    Session::new(
+        repo.to_str().unwrap(),
+        repo.parent().unwrap().to_path_buf(),
+        "::@".into(),
+    )
 }
 
 fn dispatch(session: &mut Session, command: Command) -> Result<()> {
@@ -62,7 +70,11 @@ fn drain(session: &mut Session) -> Result<()> {
 }
 
 fn start(repo: &Path) -> Result<Worker> {
-    Worker::start(repo.to_str().unwrap().into(), "::@".into())
+    Worker::start(
+        repo.to_str().unwrap().into(),
+        repo.parent().unwrap().to_path_buf(),
+        "::@".into(),
+    )
 }
 
 fn next_event(worker: &mut Worker) -> Result<WorkerEvent> {
@@ -89,7 +101,7 @@ fn run(worker: &mut Worker, command: Command) -> Result<&mut Session> {
 }
 
 /// Dispatches a view, leaving its jj effect pending
-fn pending_view(worker: &mut Worker) -> Result<(Arc<JjEffect>, Reply<Output>)> {
+fn pending_view(worker: &mut Worker) -> Result<(Arc<JjEffect>, Reply<CommandResult>)> {
     let view = Command::View {
         mode: ViewMode::Default,
     };
@@ -130,7 +142,10 @@ fn worker_holds_the_session_until_the_frontend_replies() -> Result<()> {
         let JjEffect::View(spec) = effect.as_ref() else {
             bail!("Expected a view");
         };
-        reply.send(Ok(spec.command(&[]).output()?))?;
+        assert_eq!(spec.program(), "jj");
+        assert_eq!(spec.cwd(), repo);
+        assert!(spec.args(&[]).iter().any(|arg| arg == "show"));
+        reply.send(Ok(CommandResult::from(spec.command(&[]).output()?)))?;
         assert!(matches!(
             ready(&mut worker)?.info(),
             Some(Info::Commands(_))
@@ -167,7 +182,29 @@ fn dropping_the_worker_while_a_reply_is_outstanding_stops_it() -> Result<()> {
 }
 
 #[test]
-fn refresh_preserves_expanded_files_but_only_restores_hunks_for_the_same_commit() -> Result<()> {
+fn operation_monitor_ignores_initial_state_and_wakes_on_external_operation() -> Result<()> {
+    in_repo(|repo| {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let (tx, rx) = mpsc::channel();
+        let monitor = OperationMonitor::start_with_wake(repo.to_str().unwrap(), move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
+        })?;
+        // No spurious change before an operation happens
+        assert!(!monitor.take_change()?);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        jj(repo, &["bookmark", "create", "watch-test"])?;
+        rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(monitor.take_change()?);
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn refresh_preserves_expanded_files_and_selection_for_unchanged_commits() -> Result<()> {
     in_repo(|repo| {
         let file = repo.join("notes.txt");
         fs::write(&file, "original\n")?;
@@ -186,6 +223,7 @@ fn refresh_preserves_expanded_files_but_only_restores_hunks_for_the_same_commit(
         jj(repo, &["bookmark", "create", "topic"])?;
         dispatch(&mut s, Command::Refresh)?;
         assert!(s.prompt().is_none());
+        assert_eq!(s.selected(), Some(&hunk));
         assert!(
             s.visible_nodes()
                 .any(|n| n.id == hunk && n.folded == Some(true))
@@ -204,6 +242,16 @@ fn refresh_preserves_expanded_files_but_only_restores_hunks_for_the_same_commit(
         jj(repo, &["describe", "-m", "updated"])?;
         dispatch(&mut s, Command::Refresh)?;
         assert!(s.visible_nodes().any(|n| n.id.kind() == NodeKind::Hunk));
+        Ok(())
+    })
+}
+
+#[test]
+fn commit_message_with_majjit_text_loads_cleanly() -> Result<()> {
+    in_repo(|repo| {
+        jj(repo, &["describe", "-m", "Remove _MAJJIT_ delimiter"])?;
+        let s = session(repo)?;
+        assert!(s.selected().is_some());
         Ok(())
     })
 }
@@ -239,6 +287,7 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
                 path,
                 commit_id,
                 contents,
+                line,
                 ..
             },
             reply,
@@ -249,6 +298,7 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
         assert_eq!(path, Path::new("notes.txt"));
         assert_eq!(Some(&*commit_id), previous.commit_id());
         assert_eq!(contents, "previous\n");
+        assert_eq!(line, None);
         reply.send(Ok(()))?;
 
         ready(&mut worker)?;
@@ -266,11 +316,13 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
         };
         assert!(s.select(file_id));
         worker.submit(Request::Dispatch(Command::Open))?;
-        let WorkerEvent::OpenFile(FileToOpen::WorkingCopy(path), reply) = next_event(&mut worker)?
+        let WorkerEvent::OpenFile(FileToOpen::WorkingCopy { path, line }, reply) =
+            next_event(&mut worker)?
         else {
             bail!("Expected a working copy file");
         };
         assert_eq!(path, file);
+        assert_eq!(line, None);
         reply.send(Ok(()))?;
         assert!(matches!(
             ready(&mut worker)?.info(),
@@ -312,13 +364,67 @@ fn file_view_from_outside_the_workspace_limits_the_diff_to_the_selected_path() -
                 let JjEffect::View(spec) = effect.as_ref() else {
                     bail!("Expected a diff view")
                 };
-                let output = spec.command(&[]).output()?;
-                diff = String::from_utf8_lossy(&output.stdout).into_owned();
-                Ok(Some(output))
+                let result = CommandResult::from(spec.command(&[]).output()?);
+                diff = result.stdout.clone();
+                Ok(Some(result))
             },
         )?;
         assert!(diff.contains("selected content"));
         assert!(!diff.contains("unrelated content"));
+        Ok(())
+    })
+}
+
+#[test]
+fn operation_monitor_resolves_repo_from_subdirectory() -> Result<()> {
+    in_repo(|repo| {
+        let nested = repo.join("a/b/c");
+        fs::create_dir_all(&nested)?;
+        let monitor = OperationMonitor::start(nested.to_str().unwrap())?;
+        assert!(!monitor.take_change()?);
+        jj(repo, &["describe", "-m", "from outside"])?;
+        let mut saw_change = false;
+        for _ in 0..20 {
+            if monitor.take_change()? {
+                saw_change = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(saw_change);
+        Ok(())
+    })
+}
+
+#[test]
+fn commit_description_with_unit_separator_and_backslash_loads_cleanly() -> Result<()> {
+    in_repo(|repo| {
+        let desc = "keep \\ and \x1f intact";
+        jj(repo, &["describe", "-m", desc])?;
+        let mut s = session(repo)?;
+        dispatch(&mut s, Command::DescribeInline)?;
+        assert!(matches!(
+            &s.prompt().unwrap().kind,
+            PromptKind::Text { initial } if initial == desc
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn bookmark_delete_picker_rejects_custom_input() -> Result<()> {
+    in_repo(|repo| {
+        jj(repo, &["bookmark", "create", "main", "-r", "@"])?;
+        let mut s = session(repo)?;
+        dispatch(&mut s, Command::BookmarkDelete)?;
+        let prompt = s.prompt().unwrap();
+        assert!(matches!(
+            prompt.kind,
+            PromptKind::Select {
+                allow_custom: false,
+                ..
+            }
+        ));
         Ok(())
     })
 }
@@ -355,7 +461,7 @@ fn file_picker_and_diff_keep_literal_quotes_and_backslashes() -> Result<()> {
         fs::write(repo.join(path), "contents\n")?;
         let mut s = session(repo)?;
         dispatch(&mut s, Command::FileTrack)?;
-        let PromptKind::Select { candidates } = &s.prompt().unwrap().kind else {
+        let PromptKind::Select { candidates, .. } = &s.prompt().unwrap().kind else {
             bail!("Expected file choices");
         };
         assert_eq!(candidates[0].display, path);
@@ -395,7 +501,11 @@ fn custom_commands_and_workspace_destinations_are_relative_to_the_caller() -> Re
 fn file_revsets_resolve_from_the_workspace_root() -> Result<()> {
     in_repo(|repo| {
         fs::write(repo.join("notes.txt"), "selected\n")?;
-        let s = Session::new(repo.to_str().unwrap(), r#"files("notes.txt")"#.into())?;
+        let s = Session::new(
+            repo.to_str().unwrap(),
+            repo.parent().unwrap().to_path_buf(),
+            r#"files("notes.txt")"#.into(),
+        )?;
         assert!(
             s.visible_nodes()
                 .any(|n| n.id.file_path() == Some("notes.txt"))
@@ -431,7 +541,7 @@ fn bookmark_rename_applies_both_prompt_answers_and_refreshes_the_picker() -> Res
         jj(repo, &["bookmark", "create", "alpha", "other"])?;
         let mut s = session(repo)?;
         dispatch(&mut s, Command::BookmarkRename)?;
-        let PromptKind::Select { candidates } = &s.prompt().unwrap().kind else {
+        let PromptKind::Select { candidates, .. } = &s.prompt().unwrap().kind else {
             bail!("Expected bookmark choices");
         };
         let alpha = candidates
@@ -442,7 +552,7 @@ fn bookmark_rename_applies_both_prompt_answers_and_refreshes_the_picker() -> Res
         s.submit_prompt(Some(Answer::Text("renamed".into())))?;
         drain(&mut s)?;
         dispatch(&mut s, Command::SelectByBookmark)?;
-        let PromptKind::Select { candidates } = &s.prompt().unwrap().kind else {
+        let PromptKind::Select { candidates, .. } = &s.prompt().unwrap().kind else {
             bail!("Expected bookmarks in the refreshed log");
         };
         let mut names: Vec<_> = candidates.iter().map(|c| c.display.as_str()).collect();

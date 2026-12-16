@@ -121,21 +121,11 @@ impl LogRenderer {
                 // Only the first run of surplus line number padding is removed,
                 // within a single span
                 let mut padding = self.line_num_padding;
-                let trims_start = !padding.is_empty()
-                    && text
-                        .span(0)
-                        .is_some_and(|span| span.text.starts_with(padding));
-                let changed = text.text()[if trims_start { padding.len() } else { 0 }..]
-                    .starts_with(['+', '-']);
 
                 let mut line = self.indent();
                 line.push_text("  ");
                 for span in text.spans() {
-                    line.push_style(if changed {
-                        span.style.bold()
-                    } else {
-                        span.style
-                    });
+                    line.push_style(span.style);
                     match span.text.find(padding).filter(|_| !padding.is_empty()) {
                         Some(pos) => {
                             push_detabbed(&mut line, &span.text[..pos]);

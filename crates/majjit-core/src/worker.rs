@@ -1,12 +1,18 @@
-use crate::{CommandOutput, FileToOpen, JjEffect, Session, command::Command, prompt::Answer};
+use crate::{
+    CommandOutput, CommandResult, FileToOpen, JjEffect, Session, command::Command, prompt::Answer,
+};
 use anyhow::{Result, anyhow, bail, ensure};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, select, unbounded};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, select, unbounded,
+};
 use std::{
-    process::Output,
+    path::PathBuf,
     sync::{Arc, Weak},
     thread,
     time::Duration,
 };
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub enum Request {
     Dispatch(Command),
@@ -23,7 +29,7 @@ pub enum WorkerEvent {
         running: Vec<String>,
     },
     OpenFile(FileToOpen, Reply<()>),
-    RunJj(Arc<JjEffect>, Reply<Output>),
+    RunJj(Arc<JjEffect>, Reply<CommandResult>),
 }
 
 /// Send the outcome once, or drop the reply to cancel the effect
@@ -48,8 +54,8 @@ enum Message {
     Event(WorkerEvent),
 }
 
-/// Runs one request at a time. Dropping the handle disconnects the worker
-/// without waiting for an active subprocess or cancelling it.
+/// Runs one request at a time on a background thread. Dropping the handle
+/// disconnects without blocking on the thread.
 pub struct Worker {
     requests: Arc<Sender<Job>>,
     events: Receiver<Message>,
@@ -57,11 +63,23 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(repository: String, revset: String) -> Result<Self> {
-        Self::spawn(move || Session::new(&repository, revset))
+    pub fn start(repository: String, caller_cwd: PathBuf, revset: String) -> Result<Self> {
+        Self::start_with_wake(repository, caller_cwd, revset, || {})
     }
 
-    fn spawn(init: impl FnOnce() -> Result<Session> + Send + 'static) -> Result<Self> {
+    pub fn start_with_wake(
+        repository: String,
+        caller_cwd: PathBuf,
+        revset: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::spawn(wake, move || Session::new(&repository, caller_cwd, revset))
+    }
+
+    fn spawn(
+        wake: impl Fn() + Send + Sync + 'static,
+        init: impl FnOnce() -> Result<Session> + Send + 'static,
+    ) -> Result<Self> {
         let (requests, jobs) = unbounded();
         let requests = Arc::new(requests);
         let (events_tx, events) = unbounded();
@@ -69,6 +87,7 @@ impl Worker {
             jobs,
             events: events_tx,
             frontend: Arc::downgrade(&requests),
+            wake: Arc::new(wake),
         };
         thread::Builder::new()
             .name("majjit-worker".into())
@@ -99,29 +118,45 @@ impl Worker {
             .map_err(|_| anyhow!("Worker stopped"))
     }
 
+    /// Non-blocking check for the next worker event
+    pub fn try_recv(&mut self) -> Result<Option<WorkerEvent>> {
+        match self.events.try_recv() {
+            Ok(message) => self.handle_message(message),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => bail!("Worker stopped"),
+        }
+    }
+
     /// Returns `None` if no event is available; `Duration::ZERO` never blocks
     pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<WorkerEvent>> {
         match self.events.recv_timeout(timeout) {
-            Ok(Message::Session(session)) => {
+            Ok(message) => self.handle_message(message),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => bail!("Worker stopped"),
+        }
+    }
+
+    fn handle_message(&mut self, message: Message) -> Result<Option<WorkerEvent>> {
+        match message {
+            Message::Session(session) => {
                 self.session = Some(session?);
                 Ok(Some(WorkerEvent::Ready))
             }
-            Ok(Message::Event(event)) => Ok(Some(event)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => bail!("Worker stopped"),
+            Message::Event(event) => Ok(Some(event)),
         }
     }
 }
 
 #[cfg(feature = "test-fixtures")]
 pub fn fixture() -> Result<Worker> {
-    Worker::spawn(crate::model::fixture)
+    Worker::spawn(|| {}, crate::model::fixture)
 }
 
 struct WorkerThread {
     jobs: Receiver<Job>,
     events: Sender<Message>,
     frontend: Weak<Sender<Job>>,
+    wake: Wake,
 }
 
 impl WorkerThread {
@@ -129,7 +164,7 @@ impl WorkerThread {
         let mut session = match initial {
             Ok(session) => Box::new(session),
             Err(err) => {
-                let _ = self.events.send(Message::Session(Err(err)));
+                let _ = self.send_message(Message::Session(Err(err)));
                 return;
             }
         };
@@ -137,7 +172,7 @@ impl WorkerThread {
             Self::report_error(&mut session, err);
         }
 
-        while self.events.send(Message::Session(Ok(session))).is_ok() {
+        while self.send_message(Message::Session(Ok(session))).is_ok() {
             let Ok((next, request)) = self.jobs.recv() else {
                 break;
             };
@@ -175,10 +210,16 @@ impl WorkerThread {
         session.display_error_lines(&err);
     }
 
-    fn send(&self, event: WorkerEvent) -> Result<()> {
+    fn send_message(&self, message: Message) -> Result<()> {
         self.events
-            .send(Message::Event(event))
-            .map_err(|_| anyhow!("Frontend stopped"))
+            .send(message)
+            .map_err(|_| anyhow!("Frontend stopped"))?;
+        (self.wake)();
+        Ok(())
+    }
+
+    fn send(&self, event: WorkerEvent) -> Result<()> {
+        self.send_message(Message::Event(event))
     }
 
     fn ask<T>(&self, event: impl FnOnce(Reply<T>) -> WorkerEvent) -> Result<Option<T>> {
@@ -187,7 +228,7 @@ impl WorkerThread {
             sender,
             frontend: self.frontend.clone(),
         }))?;
-        // No new job can be submitted until Ready, but shutdown must interrupt a pending reply
+        // No new job can be submitted until Ready, so only shutdown can wake jobs here
         select! {
             recv(response) -> result => result.ok().transpose(),
             recv(self.jobs) -> _ => Ok(None),
@@ -198,16 +239,20 @@ impl WorkerThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn closing_a_busy_worker_does_not_wait_for_the_operation() -> Result<()> {
         let (started, running) = bounded(0);
         let (release, blocked) = bounded(0);
-        let worker = Worker::spawn(move || {
-            started.send(())?;
-            blocked.recv()?;
-            crate::model::fixture()
-        })?;
+        let worker = Worker::spawn(
+            || {},
+            move || {
+                started.send(())?;
+                blocked.recv()?;
+                crate::model::fixture()
+            },
+        )?;
         running.recv_timeout(Duration::from_secs(5))?;
 
         let (closed, done) = bounded(0);
@@ -217,6 +262,25 @@ mod tests {
         });
         done.recv_timeout(Duration::from_secs(5))?;
         release.send(())?;
+        Ok(())
+    }
+
+    #[test]
+    fn wake_callback_fires_and_try_recv_drains_ready() -> Result<()> {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let (tx, rx) = bounded(1);
+        let mut worker = Worker::spawn(
+            move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.try_send(());
+            },
+            crate::model::fixture,
+        )?;
+        rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(matches!(worker.try_recv()?, Some(WorkerEvent::Ready)));
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        assert!(worker.try_recv()?.is_none());
         Ok(())
     }
 }

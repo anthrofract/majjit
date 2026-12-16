@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use majjit_core::prompt::{Answer, Candidate, Prompt, PromptKind};
+use majjit_core::prompt::{Answer, Candidate, Prompt, PromptId, PromptKind};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
@@ -9,6 +9,7 @@ use ratatui_textarea::{CursorMove, TextArea};
 
 /// Editing state for the active prompt
 pub struct TextInput {
+    prompt_id: PromptId,
     pub title: &'static str,
     textarea: TextArea<'static>,
     selection: Option<Selection>,
@@ -18,6 +19,7 @@ pub struct TextInput {
 /// Candidates of a select prompt that match the query, ordered so the best match is last
 pub struct Selection {
     pub candidates: Arc<[Candidate]>,
+    allow_custom: bool,
     filtered: Vec<FilteredCandidate>,
     selected: usize,
 }
@@ -32,20 +34,29 @@ impl TextInput {
     pub fn new(prompt: &Prompt) -> Self {
         let (initial, selection) = match &prompt.kind {
             PromptKind::Text { initial } => (initial.clone(), None),
-            PromptKind::Select { candidates } => {
-                (String::new(), Some(Selection::new(candidates.clone())))
-            }
+            PromptKind::Select {
+                candidates,
+                allow_custom,
+            } => (
+                String::new(),
+                Some(Selection::new(candidates.clone(), *allow_custom)),
+            ),
         };
         let mut textarea = TextArea::new(vec![initial]);
         textarea.move_cursor(CursorMove::End);
         textarea.set_cursor_line_style(Style::default());
         textarea.set_block(Block::default());
         Self {
+            prompt_id: prompt.id,
             title: prompt.title,
             textarea,
             selection,
             viewport_height: 0,
         }
+    }
+
+    pub fn prompt_id(&self) -> PromptId {
+        self.prompt_id
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -73,14 +84,20 @@ impl TextInput {
         self.refilter();
     }
 
-    /// The entered text, or the selected candidate; `None` when no candidate matches
+    /// The entered text, or the selected candidate; `None` when no candidate matches and
+    /// custom input is disallowed
     pub fn answer(&self) -> Option<Answer> {
         match &self.selection {
             None => Some(Answer::Text(self.textarea.lines()[0].clone())),
             Some(selection) => selection
                 .filtered
                 .get(selection.selected)
-                .map(|filtered| Answer::Choice(filtered.candidate_index)),
+                .map(|filtered| Answer::Choice(filtered.candidate_index))
+                .or_else(|| {
+                    selection
+                        .allow_custom
+                        .then(|| Answer::Text(self.textarea.lines()[0].clone()))
+                }),
         }
     }
 
@@ -105,9 +122,10 @@ impl TextInput {
 }
 
 impl Selection {
-    fn new(candidates: Arc<[Candidate]>) -> Self {
+    fn new(candidates: Arc<[Candidate]>, allow_custom: bool) -> Self {
         let mut selection = Self {
             candidates,
+            allow_custom,
             filtered: Vec::new(),
             selected: 0,
         };
@@ -116,33 +134,7 @@ impl Selection {
     }
 
     fn refilter(&mut self, query: &str) {
-        let candidates = &self.candidates;
-        self.filtered = if query.is_empty() {
-            (0..candidates.len())
-                .map(|candidate_index| FilteredCandidate {
-                    candidate_index,
-                    score: 0,
-                    match_positions: Vec::new(),
-                })
-                .collect()
-        } else {
-            let matcher = SkimMatcherV2::default();
-            let mut filtered: Vec<FilteredCandidate> = candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(candidate_index, candidate)| {
-                    let (score, match_positions) =
-                        matcher.fuzzy_indices(&candidate.display, query)?;
-                    Some(FilteredCandidate {
-                        candidate_index,
-                        score,
-                        match_positions,
-                    })
-                })
-                .collect();
-            filtered.sort_by_key(|filtered| filtered.score);
-            filtered
-        };
+        self.filtered = filter_candidates(&self.candidates, |c| &c.display, query);
         self.selected = self.filtered.len().saturating_sub(1);
     }
 
@@ -188,5 +180,60 @@ impl Selection {
             return;
         }
         self.selected = (self.selected + page).min(self.filtered.len() - 1);
+    }
+}
+
+fn filter_candidates<T>(
+    candidates: &[T],
+    display: impl Fn(&T) -> &str,
+    query: &str,
+) -> Vec<FilteredCandidate> {
+    if query.is_empty() {
+        // Core sorts candidates A->Z; reverse so the first item sits at the bottom by the input
+        return (0..candidates.len())
+            .rev()
+            .map(|candidate_index| FilteredCandidate {
+                candidate_index,
+                score: 0,
+                match_positions: Vec::new(),
+            })
+            .collect();
+    }
+    let matcher = SkimMatcherV2::default();
+    let mut filtered: Vec<FilteredCandidate> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(candidate_index, candidate)| {
+            let (score, match_positions) = matcher.fuzzy_indices(display(candidate), query)?;
+            Some(FilteredCandidate {
+                candidate_index,
+                score,
+                match_positions,
+            })
+        })
+        .collect();
+    // Best match sits at the bottom (highest index), matching the empty-query order
+    filtered.sort_by_key(|item| {
+        let exact = display(&candidates[item.candidate_index]) == query;
+        (exact, item.score, std::cmp::Reverse(item.candidate_index))
+    });
+    filtered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_filter_prefers_exact_matches_and_alphabetical_ties() {
+        let candidates = ["feat-a", "feat-b", "main", "main-backup"];
+
+        let exact = filter_candidates(&candidates, |s| s, "main");
+        assert_eq!(candidates[exact.last().unwrap().candidate_index], "main");
+
+        let tied = filter_candidates(&candidates, |s| s, "feat");
+        assert_eq!(candidates[tied.last().unwrap().candidate_index], "feat-a");
+
+        assert!(filter_candidates(&candidates, |s| s, "*").is_empty());
     }
 }

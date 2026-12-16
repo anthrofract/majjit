@@ -14,7 +14,18 @@ pub use log_tree::{DiffStat, FileStatus, NodeContent, NodeId, NodeKind, VisibleN
 
 pub use model::{Changes, CommandOutput, DEFAULT_REVSET, FileToOpen, Info, Session};
 pub use op_heads::OperationMonitor;
-pub use shell_out::{JjCommandSpec, JjEffect};
+pub use shell_out::{CommandResult, JjCommandSpec, JjEffect};
+
+/// Validates `repository` with `jj` and returns the canonical workspace root path
+pub fn resolve_repository(
+    repository: &str,
+    caller_cwd: &std::path::Path,
+) -> anyhow::Result<String> {
+    Ok(shell_out::JjCommand::jj_ensure_valid_repo(
+        repository, caller_cwd,
+    )?)
+}
+
 #[cfg(feature = "test-fixtures")]
 pub use worker::fixture;
 pub use worker::{Reply, Request, Worker, WorkerEvent};

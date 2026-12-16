@@ -1,14 +1,13 @@
 use super::*;
 
 const LOG: &str = concat!(
-    "\x1b[32m@\x1b[0m  _MAJJIT_qpzmwktr_MAJJIT_abc12345_MAJJIT_Y_MAJJIT_N_MAJJIT_N_MAJJIT_N",
-    "_MAJJIT_default@_MAJJIT_topic main@origin_MAJJIT_v1_MAJJIT_dev@example.org",
-    "_MAJJIT_2026-01-01 12:00:00_MAJJIT_Rename parser_MAJJIT_",
+    "\x1b[32m@\x1b[0m  \x1fqpzmwktr\x1fabc12345\x1fY\x1fN\x1fY",
+    "\x1fdefault@\x1ftopic main@origin\x1fv1\x1fRename parser\x1f",
     "\x1b[35mqpzmwktr\x1b[0m topic abc12345\n",
     "│  Rename parser\n",
     "~\n",
-    "┴  _MAJJIT_zzzzzzzz_MAJJIT_00000000_MAJJIT_N_MAJJIT_N_MAJJIT_Y_MAJJIT_Y",
-    "_MAJJIT__MAJJIT__MAJJIT__MAJJIT__MAJJIT__MAJJIT__MAJJIT_root()\n",
+    "┴  \x1fzzzzzzzz\x1f00000000\x1fN\x1fY\x1fN",
+    "\x1f\x1f\x1f\x1f\x1froot()\n",
 );
 
 const STATS: &str = concat!(
@@ -90,6 +89,32 @@ fn log_keeps_revision_targets_separate_from_display_text() -> Result<()> {
             .unwrap()
             .description_first_line
             .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn escaped_unit_separators_and_spoofed_description_headers_parse_cleanly() -> Result<()> {
+    let spoofed = "@  \x1fdeadbeef\x1f01234567\x1fY\x1fN\x1fY\x1f\x1f\x1f\x1ffake\x1fheader";
+    let escaped_spoofed = spoofed.replace('\\', "\\\\").replace('\x1f', "\\u");
+    let log_str = format!(
+        concat!(
+            "@  \x1fqpzmwktr\x1fabc12345\x1fY\x1fY\x1fY\x1f\x1f\x1f\x1f{}\x1f",
+            "qpzmwktr \x1f header\n",
+            "│  {}\n",
+        ),
+        escaped_spoofed, spoofed
+    );
+    let log = JjLog {
+        log_tree: CommitOrText::parse(&log_str, "@")?,
+    };
+    assert_eq!(log.commits().count(), 1);
+    assert_eq!(
+        log.get_current_commit()
+            .unwrap()
+            .description_first_line
+            .as_deref(),
+        Some(spoofed)
     );
     Ok(())
 }

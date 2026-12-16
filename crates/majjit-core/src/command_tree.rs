@@ -6,7 +6,7 @@ use crate::command::{
     SimplifyParentsMode, SplitDestination, SplitDestinationType, SquashMode, ViewMode,
 };
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -48,7 +48,10 @@ impl CommandTreeNodeChildren {
         key: Key,
         node: CommandTreeNode,
     ) {
-        self.nodes.insert(key, node);
+        assert!(
+            self.nodes.insert(key, node).is_none(),
+            "Duplicate keybinding {key:?} in group {help_group:?}"
+        );
         self.help.entry(help_group).or_default().push(HelpEntry {
             key,
             text: help_text,
@@ -87,51 +90,111 @@ impl CommandTreeNode {
         keys.iter()
             .try_fold(self, |node, key| node.children.as_ref()?.nodes.get(key))
     }
+}
 
-    fn descendant_mut(&mut self, keys: &[Key]) -> Option<&mut Self> {
-        keys.iter()
-            .try_fold(self, |node, key| node.children.as_mut()?.nodes.get_mut(key))
+struct MenuBuilder<'a> {
+    group: &'static str,
+    children: &'a mut CommandTreeNodeChildren,
+}
+
+impl MenuBuilder<'_> {
+    fn action(&mut self, key: Key, text: &'static str, command: Command) {
+        self.children
+            .add_child(self.group, text, key, CommandTreeNode::new_action(command));
+    }
+
+    fn cmd(&mut self, key: char, text: &'static str, command: Command) {
+        self.action(Key::Char(key), text, command);
+    }
+
+    fn menu(
+        &mut self,
+        key: char,
+        text: &'static str,
+        submenu_group: &'static str,
+        build: impl FnOnce(&mut MenuBuilder<'_>),
+    ) {
+        let mut node = CommandTreeNode::new_children();
+        build(&mut MenuBuilder {
+            group: submenu_group,
+            children: node.children.as_mut().unwrap(),
+        });
+        self.children
+            .add_child(self.group, text, Key::Char(key), node);
+    }
+
+    fn save_then(
+        &mut self,
+        key: char,
+        text: &'static str,
+        submenu_group: &'static str,
+        build: impl FnOnce(&mut MenuBuilder<'_>),
+    ) {
+        let mut node = CommandTreeNode::new_action_with_children(Command::SaveSelection);
+        build(&mut MenuBuilder {
+            group: submenu_group,
+            children: node.children.as_mut().unwrap(),
+        });
+        self.children
+            .add_child(self.group, text, Key::Char(key), node);
+    }
+
+    fn select_dest(
+        &mut self,
+        key: char,
+        text: &'static str,
+        dest_group: &'static str,
+        dest_text: &'static str,
+        command: Command,
+    ) {
+        self.save_then(key, text, dest_group, |m| {
+            m.action(Key::Enter, dest_text, command);
+        });
     }
 }
 
-#[derive(Debug)]
+static ROOT: LazyLock<CommandTreeNode> = LazyLock::new(build_bindings);
+
+/// Tracks the active prefix cursor over the static command binding tree
+#[derive(Debug, Default, Clone)]
 pub struct CommandTree {
-    root: CommandTreeNode,
     prefix: Vec<Key>,
 }
 
 impl CommandTree {
-    fn add_children(
-        &mut self,
-        entries: Vec<(&'static str, &'static str, Vec<Key>, CommandTreeNode)>,
-    ) {
-        for (help_group, help_text, keys, node) in entries {
-            let (last_key, rest_keys) = keys.split_last().unwrap();
-            let dest_node = self.root.descendant_mut(rest_keys).unwrap();
-            let children = dest_node.children.as_mut().unwrap();
-            children.add_child(help_group, help_text, *last_key, node)
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Top-level bindings.
-    pub fn children(&self) -> &CommandTreeNodeChildren {
-        self.root.children.as_ref().unwrap()
+    /// Top-level bindings
+    pub fn children(&self) -> &'static CommandTreeNodeChildren {
+        ROOT.children.as_ref().unwrap()
+    }
+
+    /// Bindings for the currently pending submenu, or top-level bindings when idle
+    pub fn current_children(&self) -> &'static CommandTreeNodeChildren {
+        ROOT.descendant(&self.prefix)
+            .and_then(|node| node.children.as_ref())
+            .unwrap_or_else(|| self.children())
+    }
+
+    pub fn prefix(&self) -> &[Key] {
+        &self.prefix
     }
 
     /// Looks up `key` after the pending prefix. An unbound key returns `None` and keeps the
     /// prefix; a submenu (even one with an action) extends the prefix; a leaf clears it.
-    pub fn press(&mut self, key: Key) -> Option<&CommandTreeNode> {
-        let Self { root, prefix } = self;
-        let node = root
-            .descendant(prefix)?
+    pub fn press(&mut self, key: Key) -> Option<&'static CommandTreeNode> {
+        let node = ROOT
+            .descendant(&self.prefix)?
             .children
             .as_ref()?
             .nodes
             .get(&key)?;
         if node.children.is_some() {
-            prefix.push(key);
+            self.prefix.push(key);
         } else {
-            prefix.clear();
+            self.prefix.clear();
         }
         Some(node)
     }
@@ -143,2025 +206,986 @@ impl CommandTree {
     pub fn is_pending(&self) -> bool {
         !self.prefix.is_empty()
     }
+}
 
-    pub(crate) fn new() -> Self {
-        let items = vec![
-            (
-                "Commands",
-                "Abandon",
-                vec![Key::Char('a')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Abandon",
-                "Selection",
-                vec![Key::Char('a'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::Abandon {
-                    mode: AbandonMode::Default,
-                }),
-            ),
-            (
-                "Abandon",
-                "Selection (retain bookmarks)",
-                vec![Key::Char('a'), Key::Char('b')],
-                CommandTreeNode::new_action(Command::Abandon {
-                    mode: AbandonMode::RetainBookmarks,
-                }),
-            ),
-            (
-                "Abandon",
-                "Selection (restore descendants)",
-                vec![Key::Char('a'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::Abandon {
-                    mode: AbandonMode::RestoreDescendants,
-                }),
-            ),
-            (
-                "Commands",
-                "Absorb",
-                vec![Key::Char('A')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Absorb",
-                "From selection",
-                vec![Key::Char('A'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::Absorb {
-                    mode: AbsorbMode::Default,
-                }),
-            ),
-            (
-                "Absorb",
-                "From selection into destination",
-                vec![Key::Char('A'), Key::Char('i')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Absorb into",
-                "Select destination",
-                vec![Key::Char('A'), Key::Char('i'), Key::Enter],
-                CommandTreeNode::new_action(Command::Absorb {
-                    mode: AbsorbMode::Into,
-                }),
-            ),
-            (
-                "Commands",
-                "Bookmark",
-                vec![Key::Char('b')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Commands",
-                "Custom",
-                vec![Key::Char('C')],
-                CommandTreeNode::new_action(Command::Custom),
-            ),
-            (
-                "Bookmark",
-                "Advance to selection (skip empty)",
-                vec![Key::Char('b'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::BookmarkAdvance { skip_empty: true }),
-            ),
-            (
-                "Bookmark",
-                "Advance to selection",
-                vec![Key::Char('b'), Key::Char('A')],
-                CommandTreeNode::new_action(Command::BookmarkAdvance { skip_empty: false }),
-            ),
-            (
-                "Bookmark",
-                "Create at selection",
-                vec![Key::Char('b'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::BookmarkCreate),
-            ),
-            (
-                "Bookmark",
-                "List",
-                vec![Key::Char('b'), Key::Char('L')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Bookmark list",
-                "All",
-                vec![Key::Char('b'), Key::Char('L'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::BookmarkListAll),
-            ),
-            (
-                "Bookmark list",
-                "Local only",
-                vec![Key::Char('b'), Key::Char('L'), Key::Char('L')],
-                CommandTreeNode::new_action(Command::BookmarkListLocal),
-            ),
-            (
-                "Bookmark list",
-                "Tracked remote",
-                vec![Key::Char('b'), Key::Char('L'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::BookmarkListTracked),
-            ),
-            (
-                "Bookmark list",
-                "Untracked remote",
-                vec![Key::Char('b'), Key::Char('L'), Key::Char('u')],
-                CommandTreeNode::new_action(Command::BookmarkListUntracked),
-            ),
-            (
-                "Bookmark list",
-                "Conflicted",
-                vec![Key::Char('b'), Key::Char('L'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::BookmarkListConflicted),
-            ),
-            (
-                "Bookmark",
-                "Move",
-                vec![Key::Char('b'), Key::Char('m')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Bookmark move",
-                "Selected bookmark to destination",
-                vec![Key::Char('b'), Key::Char('m'), Key::Char('m')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Move bookmark to",
-                "Select destination",
-                vec![Key::Char('b'), Key::Char('m'), Key::Char('m'), Key::Enter],
-                CommandTreeNode::new_action(Command::BookmarkMove),
-            ),
-            (
-                "Bookmark",
-                "Rename",
-                vec![Key::Char('b'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::BookmarkRename),
-            ),
-            (
-                "Bookmark",
-                "Track",
-                vec![Key::Char('b'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::BookmarkTrack),
-            ),
-            (
-                "Bookmark",
-                "Untrack",
-                vec![Key::Char('b'), Key::Char('u')],
-                CommandTreeNode::new_action(Command::BookmarkUntrack),
-            ),
-            (
-                "Bookmark",
-                "Delete",
-                vec![Key::Char('b'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::BookmarkDelete),
-            ),
-            (
-                "Bookmark",
-                "Forget",
-                vec![Key::Char('b'), Key::Char('f')],
-                CommandTreeNode::new_action(Command::BookmarkForget {
-                    include_remotes: false,
-                }),
-            ),
-            (
-                "Bookmark",
-                "Forget (including remotes)",
-                vec![Key::Char('b'), Key::Char('F')],
-                CommandTreeNode::new_action(Command::BookmarkForget {
-                    include_remotes: true,
-                }),
-            ),
-            (
-                "Bookmark",
-                "Set to selection",
-                vec![Key::Char('b'), Key::Char('s')],
-                CommandTreeNode::new_action(Command::BookmarkSet),
-            ),
-            (
-                "Commands",
-                "Commit",
-                vec![Key::Char('c')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Commit",
-                "Selection",
-                vec![Key::Char('c'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::Commit),
-            ),
-            (
-                "Commands",
-                "Describe",
-                vec![Key::Char('d')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Describe",
-                "Selection",
-                vec![Key::Char('d'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::DescribeInline),
-            ),
-            (
-                "Describe",
-                "Selection in editor",
-                vec![Key::Char('d'), Key::Char('D')],
-                CommandTreeNode::new_action(Command::Describe),
-            ),
-            (
-                "Describe",
-                "Clear description",
-                vec![Key::Char('d'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::ClearDescription),
-            ),
-            (
-                "Commands",
-                "Duplicate",
-                vec![Key::Char('D')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Duplicate",
-                "Selection",
-                vec![Key::Char('D'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::Duplicate {
-                    destination_type: DuplicateDestinationType::Default,
-                    destination: DuplicateDestination::Default,
-                }),
-            ),
-            (
-                "Commands",
-                "Select",
-                vec![Key::Char('/')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Select",
-                "Target",
-                vec![Key::Char('/'), Key::Char('/')],
-                CommandTreeNode::new_action(Command::SelectInRevset),
-            ),
-            (
-                "Select",
-                "Bookmark",
-                vec![Key::Char('/'), Key::Char('b')],
-                CommandTreeNode::new_action(Command::SelectByBookmark),
-            ),
-            (
-                "Select",
-                "Description",
-                vec![Key::Char('/'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::SelectByDescription),
-            ),
-            (
-                "Select",
-                "Tag",
-                vec![Key::Char('/'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::SelectByTag),
-            ),
-            (
-                "Duplicate",
-                "Selection onto destination",
-                vec![Key::Char('D'), Key::Char('o')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Duplicate onto",
-                "Select destination",
-                vec![Key::Char('D'), Key::Char('o'), Key::Enter],
-                CommandTreeNode::new_action(Command::Duplicate {
-                    destination_type: DuplicateDestinationType::Onto,
-                    destination: DuplicateDestination::Selection,
-                }),
-            ),
-            (
-                "Duplicate",
-                "Selection insert after destination",
-                vec![Key::Char('D'), Key::Char('a')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Duplicate insert after",
-                "Select destination",
-                vec![Key::Char('D'), Key::Char('a'), Key::Enter],
-                CommandTreeNode::new_action(Command::Duplicate {
-                    destination_type: DuplicateDestinationType::InsertAfter,
-                    destination: DuplicateDestination::Selection,
-                }),
-            ),
-            (
-                "Duplicate",
-                "Selection insert before destination",
-                vec![Key::Char('D'), Key::Char('b')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Duplicate insert before",
-                "Select destination",
-                vec![Key::Char('D'), Key::Char('b'), Key::Enter],
-                CommandTreeNode::new_action(Command::Duplicate {
-                    destination_type: DuplicateDestinationType::InsertBefore,
-                    destination: DuplicateDestination::Selection,
-                }),
-            ),
-            (
-                "Commands",
-                "Edit",
-                vec![Key::Char('e')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Edit",
-                "Selection",
-                vec![Key::Char('e'), Key::Char('e')],
-                CommandTreeNode::new_action(Command::Edit),
-            ),
-            (
-                "Edit",
-                "Target",
-                vec![Key::Char('e'), Key::Char('/')],
-                CommandTreeNode::new_action(Command::EditTarget),
-            ),
-            (
-                "Commands",
-                "Evolog",
-                vec![Key::Char('E')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Evolog",
-                "Selection",
-                vec![Key::Char('E'), Key::Char('e')],
-                CommandTreeNode::new_action(Command::Evolog { patch: false }),
-            ),
-            (
-                "Evolog",
-                "Selection (patch)",
-                vec![Key::Char('E'), Key::Char('E')],
-                CommandTreeNode::new_action(Command::Evolog { patch: true }),
-            ),
-            (
-                "Commands",
-                "File",
-                vec![Key::Char('f')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "File",
-                "Track (enter filepath)",
-                vec![Key::Char('f'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::FileTrack),
-            ),
-            (
-                "File",
-                "Untrack selection (must be ignored)",
-                vec![Key::Char('f'), Key::Char('u')],
-                CommandTreeNode::new_action(Command::FileUntrack),
-            ),
-            (
-                "Commands",
-                "Git",
-                vec![Key::Char('g')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Git",
-                "Fetch",
-                vec![Key::Char('g'), Key::Char('f')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Git fetch",
-                "Default",
-                vec![Key::Char('g'), Key::Char('f'), Key::Char('f')],
-                CommandTreeNode::new_action(Command::GitFetch {
-                    mode: GitFetchMode::Default,
-                }),
-            ),
-            (
-                "Git fetch",
-                "All remotes",
-                vec![Key::Char('g'), Key::Char('f'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::GitFetch {
-                    mode: GitFetchMode::AllRemotes,
-                }),
-            ),
-            (
-                "Git fetch",
-                "Tracked bookmarks",
-                vec![Key::Char('g'), Key::Char('f'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::GitFetch {
-                    mode: GitFetchMode::Tracked,
-                }),
-            ),
-            (
-                "Git fetch",
-                "Branch by name",
-                vec![Key::Char('g'), Key::Char('f'), Key::Char('b')],
-                CommandTreeNode::new_action(Command::GitFetch {
-                    mode: GitFetchMode::Branch,
-                }),
-            ),
-            (
-                "Git fetch",
-                "Remote by name",
-                vec![Key::Char('g'), Key::Char('f'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::GitFetch {
-                    mode: GitFetchMode::Remote,
-                }),
-            ),
-            (
-                "Git",
-                "Push",
-                vec![Key::Char('g'), Key::Char('p')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Git push",
-                "Default",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('p')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Default,
-                }),
-            ),
-            (
-                "Git push",
-                "All bookmarks",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::All,
-                }),
-            ),
-            (
-                "Git push",
-                "Bookmarks at selection",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Revision,
-                }),
-            ),
-            (
-                "Git push",
-                "Tracked bookmarks",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Tracked,
-                }),
-            ),
-            (
-                "Git push",
-                "Deleted bookmarks",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Deleted,
-                }),
-            ),
-            (
-                "Git push",
-                "New bookmark for selection",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Change,
-                }),
-            ),
-            (
-                "Git push",
-                "New named bookmark for selection",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('n')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Named,
-                }),
-            ),
-            (
-                "Git push",
-                "Bookmark by name",
-                vec![Key::Char('g'), Key::Char('p'), Key::Char('b')],
-                CommandTreeNode::new_action(Command::GitPush {
-                    mode: GitPushMode::Bookmark,
-                }),
-            ),
-            (
-                "Commands",
-                "Interdiff",
-                vec![Key::Char('i')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Interdiff",
-                "From @ to selection",
-                vec![Key::Char('i'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::Interdiff {
-                    mode: InterdiffMode::ToSelection,
-                }),
-            ),
-            (
-                "Interdiff",
-                "From selection to @",
-                vec![Key::Char('i'), Key::Char('f')],
-                CommandTreeNode::new_action(Command::Interdiff {
-                    mode: InterdiffMode::FromSelection,
-                }),
-            ),
-            (
-                "Interdiff",
-                "From selection to destination",
-                vec![Key::Char('i'), Key::Char('i')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Interdiff to destination",
-                "Select destination",
-                vec![Key::Char('i'), Key::Char('i'), Key::Enter],
-                CommandTreeNode::new_action(Command::Interdiff {
-                    mode: InterdiffMode::FromSelectionToDestination,
-                }),
-            ),
-            (
-                "Commands",
-                "Metaedit",
-                vec![Key::Char('m')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Metaedit",
-                "Update change-id",
-                vec![Key::Char('m'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::Metaedit {
-                    action: MetaeditAction::UpdateChangeId,
-                }),
-            ),
-            (
-                "Metaedit",
-                "Update author timestamp to now",
-                vec![Key::Char('m'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::Metaedit {
-                    action: MetaeditAction::UpdateAuthorTimestamp,
-                }),
-            ),
-            (
-                "Metaedit",
-                "Update author to configured user",
-                vec![Key::Char('m'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::Metaedit {
-                    action: MetaeditAction::UpdateAuthor,
-                }),
-            ),
-            (
-                "Metaedit",
-                "Set author",
-                vec![Key::Char('m'), Key::Char('A')],
-                CommandTreeNode::new_action(Command::Metaedit {
-                    action: MetaeditAction::SetAuthor,
-                }),
-            ),
-            (
-                "Metaedit",
-                "Set author timestamp",
-                vec![Key::Char('m'), Key::Char('T')],
-                CommandTreeNode::new_action(Command::Metaedit {
-                    action: MetaeditAction::SetAuthorTimestamp,
-                }),
-            ),
-            (
-                "Metaedit",
-                "Force rewrite",
-                vec![Key::Char('m'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::Metaedit {
-                    action: MetaeditAction::ForceRewrite,
-                }),
-            ),
-            (
-                "Commands",
-                "Log revset",
-                vec![Key::Char('L')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Log revset",
-                "Default",
-                vec![Key::Char('L'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Default,
-                }),
-            ),
-            (
-                "Log revset",
-                "Jj default",
-                vec![Key::Char('L'), Key::Char('D')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::JjDefault,
-                }),
-            ),
-            (
-                "Log revset",
-                "Custom",
-                vec![Key::Char('L'), Key::Char('L')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Custom,
-                }),
-            ),
-            (
-                "Log revset",
-                "All commits",
-                vec![Key::Char('L'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::All,
-                }),
-            ),
-            (
-                "Log revset",
-                "Mutable",
-                vec![Key::Char('L'), Key::Char('m')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Mutable,
-                }),
-            ),
-            (
-                "Log revset",
-                "Current stack",
-                vec![Key::Char('L'), Key::Char('s')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Stack,
-                }),
-            ),
-            (
-                "Log revset",
-                "Conflicts",
-                vec![Key::Char('L'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Conflicts,
-                }),
-            ),
-            (
-                "Log revset",
-                "@ ancestry",
-                vec![Key::Char('L'), Key::Char('w')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::WorkingCopyAncestry,
-                }),
-            ),
-            (
-                "Log revset",
-                "Mine",
-                vec![Key::Char('L'), Key::Char('i')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Mine,
-                }),
-            ),
-            (
-                "Log revset",
-                "Bookmarks and tags",
-                vec![Key::Char('L'), Key::Char('b')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Bookmarks,
-                }),
-            ),
-            (
-                "Log revset",
-                "Recent",
-                vec![Key::Char('L'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::SetRevset {
-                    mode: SetRevsetMode::Recent,
-                }),
-            ),
-            (
-                "Commands",
-                "New",
-                vec![Key::Char('n')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "New",
-                "After selection",
-                vec![Key::Char('n'), Key::Char('n')],
-                CommandTreeNode::new_action(Command::New {
-                    mode: NewMode::Default,
-                }),
-            ),
-            (
-                "New",
-                "After selection (rebase children)",
-                vec![Key::Char('n'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::New {
-                    mode: NewMode::InsertAfter,
-                }),
-            ),
-            (
-                "New",
-                "Before selection (rebase children)",
-                vec![Key::Char('n'), Key::Char('b')],
-                CommandTreeNode::new_action(Command::New {
-                    mode: NewMode::Before,
-                }),
-            ),
-            (
-                "New",
-                "After trunk",
-                vec![Key::Char('n'), Key::Char('m')],
-                CommandTreeNode::new_action(Command::New {
-                    mode: NewMode::AfterTrunk,
-                }),
-            ),
-            (
-                "New",
-                "After trunk (sync)",
-                vec![Key::Char('n'), Key::Char('M')],
-                CommandTreeNode::new_action(Command::NewAfterTrunkSync),
-            ),
-            (
-                "New",
-                "After target",
-                vec![Key::Char('n'), Key::Char('/')],
-                CommandTreeNode::new_action(Command::NewAtTarget),
-            ),
-            (
-                "New",
-                "After revsets",
-                vec![Key::Char('n'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::NewRevsets),
-            ),
-            (
-                "Commands",
-                "Next",
-                vec![Key::Char('N')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Commands",
-                "Open",
-                vec![Key::Char('o')],
-                CommandTreeNode::new_action(Command::Open),
-            ),
-            (
-                "Commands",
-                "Resolve",
-                vec![Key::Char('O')],
-                CommandTreeNode::new_action(Command::Resolve),
-            ),
-            (
-                "Commands",
-                "Parallelize",
-                vec![Key::Char('p')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Parallelize",
-                "Selection with parent",
-                vec![Key::Char('p'), Key::Char('p')],
-                CommandTreeNode::new_action(Command::Parallelize {
-                    source: ParallelizeSource::Selection,
-                }),
-            ),
-            (
-                "Parallelize",
-                "From selection to destination",
-                vec![Key::Char('p'), Key::Char('P')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Parallelize range",
-                "Select destination",
-                vec![Key::Char('p'), Key::Char('P'), Key::Enter],
-                CommandTreeNode::new_action(Command::Parallelize {
-                    source: ParallelizeSource::Range,
-                }),
-            ),
-            (
-                "Parallelize",
-                "Revset",
-                vec![Key::Char('p'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::Parallelize {
-                    source: ParallelizeSource::Revset,
-                }),
-            ),
-            (
-                "Next",
-                "Next",
-                vec![Key::Char('N'), Key::Char('n')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::Default,
-                    offset: false,
-                }),
-            ),
-            (
+fn add_next_prev(m: &mut MenuBuilder<'_>, direction: NextPrevDirection) {
+    let (lower, upper, labels) = match direction {
+        NextPrevDirection::Next => (
+            'n',
+            'N',
+            [
                 "Next",
                 "Nth next",
-                vec![Key::Char('N'), Key::Char('N')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::Default,
-                    offset: true,
-                }),
-            ),
-            (
-                "Next",
                 "Next (edit)",
-                vec![Key::Char('N'), Key::Char('e')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::Edit,
-                    offset: false,
-                }),
-            ),
-            (
-                "Next",
                 "Nth next (edit)",
-                vec![Key::Char('N'), Key::Char('E')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::Edit,
-                    offset: true,
-                }),
-            ),
-            (
-                "Next",
                 "Next (no-edit)",
-                vec![Key::Char('N'), Key::Char('x')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::NoEdit,
-                    offset: false,
-                }),
-            ),
-            (
-                "Next",
                 "Nth next (no-edit)",
-                vec![Key::Char('N'), Key::Char('X')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::NoEdit,
-                    offset: true,
-                }),
-            ),
-            (
-                "Next",
                 "Next conflict",
-                vec![Key::Char('N'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Next,
-                    mode: NextPrevMode::Conflict,
-                    offset: false,
-                }),
-            ),
-            (
-                "Commands",
-                "Previous",
-                vec![Key::Char('P')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Previous",
-                "Previous",
-                vec![Key::Char('P'), Key::Char('p')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::Default,
-                    offset: false,
-                }),
-            ),
-            (
+            ],
+        ),
+        NextPrevDirection::Prev => (
+            'p',
+            'P',
+            [
                 "Previous",
                 "Nth previous",
-                vec![Key::Char('P'), Key::Char('P')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::Default,
-                    offset: true,
-                }),
-            ),
-            (
-                "Previous",
                 "Previous (edit)",
-                vec![Key::Char('P'), Key::Char('e')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::Edit,
-                    offset: false,
-                }),
-            ),
-            (
-                "Previous",
                 "Nth previous (edit)",
-                vec![Key::Char('P'), Key::Char('E')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::Edit,
-                    offset: true,
-                }),
-            ),
-            (
-                "Previous",
                 "Previous (no-edit)",
-                vec![Key::Char('P'), Key::Char('x')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::NoEdit,
-                    offset: false,
-                }),
-            ),
-            (
-                "Previous",
                 "Nth previous (no-edit)",
-                vec![Key::Char('P'), Key::Char('X')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::NoEdit,
-                    offset: true,
-                }),
-            ),
-            (
-                "Previous",
                 "Previous conflict",
-                vec![Key::Char('P'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::NextPrev {
-                    direction: NextPrevDirection::Prev,
-                    mode: NextPrevMode::Conflict,
-                    offset: false,
-                }),
-            ),
-            (
-                "Commands",
-                "Squash",
-                vec![Key::Char('s')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Squash",
-                "Selection into parent",
-                vec![Key::Char('s'), Key::Char('s')],
-                CommandTreeNode::new_action(Command::Squash {
-                    mode: SquashMode::Default,
-                }),
-            ),
-            (
-                "Squash",
-                "Selection into destination",
-                vec![Key::Char('s'), Key::Char('i')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Squash into",
-                "Select destination",
-                vec![Key::Char('s'), Key::Char('i'), Key::Enter],
-                CommandTreeNode::new_action(Command::Squash {
-                    mode: SquashMode::Into,
-                }),
-            ),
-            (
-                "Commands",
-                "Split",
-                vec![Key::Char('S')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Split",
-                "Selection",
-                vec![Key::Char('S'), Key::Char('s')],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::Default,
-                    destination: SplitDestination::Default,
-                    parallel: false,
-                }),
-            ),
-            (
-                "Split",
-                "Custom",
-                vec![Key::Char('S'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::SplitCustom),
-            ),
-            (
-                "Split",
-                "Selection (parallel)",
-                vec![Key::Char('S'), Key::Char('S')],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::Default,
-                    destination: SplitDestination::Default,
-                    parallel: true,
-                }),
-            ),
-            (
-                "Split",
-                "Selection onto destination",
-                vec![Key::Char('S'), Key::Char('o')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Split onto",
-                "Select destination",
-                vec![Key::Char('S'), Key::Char('o'), Key::Enter],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::Onto,
-                    destination: SplitDestination::Selection,
-                    parallel: false,
-                }),
-            ),
-            (
-                "Split",
-                "Selection after destination",
-                vec![Key::Char('S'), Key::Char('a')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Split after",
-                "Select destination",
-                vec![Key::Char('S'), Key::Char('a'), Key::Enter],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::InsertAfter,
-                    destination: SplitDestination::Selection,
-                    parallel: false,
-                }),
-            ),
-            (
-                "Split",
-                "Selection before destination",
-                vec![Key::Char('S'), Key::Char('b')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Split before",
-                "Select destination",
-                vec![Key::Char('S'), Key::Char('b'), Key::Enter],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::InsertBefore,
-                    destination: SplitDestination::Selection,
-                    parallel: false,
-                }),
-            ),
-            (
-                "Split",
-                "Selection onto destination (parallel)",
-                vec![Key::Char('S'), Key::Char('O')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Split onto",
-                "Select destination (parallel)",
-                vec![Key::Char('S'), Key::Char('O'), Key::Enter],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::Onto,
-                    destination: SplitDestination::Selection,
-                    parallel: true,
-                }),
-            ),
-            (
-                "Split",
-                "Selection after destination (parallel)",
-                vec![Key::Char('S'), Key::Char('A')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Split after",
-                "Select destination (parallel)",
-                vec![Key::Char('S'), Key::Char('A'), Key::Enter],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::InsertAfter,
-                    destination: SplitDestination::Selection,
-                    parallel: true,
-                }),
-            ),
-            (
-                "Split",
-                "Selection before destination (parallel)",
-                vec![Key::Char('S'), Key::Char('B')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Split before",
-                "Select destination (parallel)",
-                vec![Key::Char('S'), Key::Char('B'), Key::Enter],
-                CommandTreeNode::new_action(Command::Split {
-                    destination_type: SplitDestinationType::InsertBefore,
-                    destination: SplitDestination::Selection,
-                    parallel: true,
-                }),
-            ),
-            (
-                "Commands",
-                "Status",
-                vec![Key::Char('t')],
-                CommandTreeNode::new_action(Command::Status),
-            ),
-            (
-                "Commands",
-                "Sign",
-                vec![Key::Char('G')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Sign",
-                "Selection",
-                vec![Key::Char('G'), Key::Char('s')],
-                CommandTreeNode::new_action(Command::Sign {
-                    action: SignAction::Sign,
-                    range: false,
-                }),
-            ),
-            (
-                "Sign",
-                "From selection to destination",
-                vec![Key::Char('G'), Key::Char('G')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Sign range",
-                "Select destination",
-                vec![Key::Char('G'), Key::Char('G'), Key::Enter],
-                CommandTreeNode::new_action(Command::Sign {
-                    action: SignAction::Sign,
-                    range: true,
-                }),
-            ),
-            (
-                "Sign",
-                "Unsign selection",
-                vec![Key::Char('G'), Key::Char('u')],
-                CommandTreeNode::new_action(Command::Sign {
-                    action: SignAction::Unsign,
-                    range: false,
-                }),
-            ),
-            (
-                "Sign",
-                "Unsign from selection to destination",
-                vec![Key::Char('G'), Key::Char('U')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Unsign range",
-                "Select destination",
-                vec![Key::Char('G'), Key::Char('U'), Key::Enter],
-                CommandTreeNode::new_action(Command::Sign {
-                    action: SignAction::Unsign,
-                    range: true,
-                }),
-            ),
-            (
-                "Commands",
-                "Simplify parents",
-                vec![Key::Char('y')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Simplify parents of",
-                "Selection",
-                vec![Key::Char('y'), Key::Char('y')],
-                CommandTreeNode::new_action(Command::SimplifyParents {
-                    mode: SimplifyParentsMode::Revisions,
-                }),
-            ),
-            (
-                "Simplify parents of",
-                "Selection with descendants",
-                vec![Key::Char('y'), Key::Char('Y')],
-                CommandTreeNode::new_action(Command::SimplifyParents {
-                    mode: SimplifyParentsMode::Source,
-                }),
-            ),
-            (
-                "Commands",
-                "Rebase",
-                vec![Key::Char('r')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase",
-                "Selected branch",
-                vec![Key::Char('r'), Key::Char('b')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Rebase",
-                "Selected branch onto trunk",
-                vec![Key::Char('r'), Key::Char('m')],
-                CommandTreeNode::new_action(Command::RebaseSelectedBranchOntoTrunk),
-            ),
-            (
-                "Rebase",
-                "Selected branch onto trunk (sync)",
-                vec![Key::Char('r'), Key::Char('M')],
-                CommandTreeNode::new_action(Command::RebaseSelectedBranchOntoTrunkSync),
-            ),
-            (
-                "Rebase",
-                "Selected source",
-                vec![Key::Char('r'), Key::Char('s')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Rebase",
-                "Selected revision",
-                vec![Key::Char('r'), Key::Char('r')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Rebase",
-                "Custom",
-                vec![Key::Char('r'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::RebaseCustom),
-            ),
-            (
-                "Rebase branch",
-                "Insert after",
-                vec![Key::Char('r'), Key::Char('b'), Key::Char('a')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase branch",
-                "Insert before",
-                vec![Key::Char('r'), Key::Char('b'), Key::Char('b')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase branch",
-                "Onto",
-                vec![Key::Char('r'), Key::Char('b'), Key::Char('o')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase branch after",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('b'), Key::Char('a'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase branch after",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('a'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase branch after",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('a'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase branch after",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('a'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                }),
-            ),
-            (
-                "Rebase branch before",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('b'), Key::Char('b'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase branch before",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('b'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase branch before",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('b'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase branch before",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('b'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                }),
-            ),
-            (
-                "Rebase branch onto",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('b'), Key::Char('o'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase branch onto",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('o'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase branch onto",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('o'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase branch onto",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('o'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Branch,
-                    destination_type: RebaseDestinationType::Onto,
-                }),
-            ),
-            (
-                "Rebase source",
-                "Insert after",
-                vec![Key::Char('r'), Key::Char('s'), Key::Char('a')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase source",
-                "Insert before",
-                vec![Key::Char('r'), Key::Char('s'), Key::Char('b')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase source",
-                "Onto",
-                vec![Key::Char('r'), Key::Char('s'), Key::Char('o')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase source after",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('s'), Key::Char('a'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase source after",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('a'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase source after",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('a'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase source after",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('a'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                }),
-            ),
-            (
-                "Rebase source before",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('s'), Key::Char('b'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase source before",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('b'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase source before",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('b'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase source before",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('b'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                }),
-            ),
-            (
-                "Rebase source onto",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('s'), Key::Char('o'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase source onto",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('o'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase source onto",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('o'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase source onto",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('s'),
-                    Key::Char('o'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Source,
-                    destination_type: RebaseDestinationType::Onto,
-                }),
-            ),
-            (
-                "Rebase revision",
-                "Insert after",
-                vec![Key::Char('r'), Key::Char('r'), Key::Char('a')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase revision",
-                "Insert before",
-                vec![Key::Char('r'), Key::Char('r'), Key::Char('b')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase revision",
-                "Onto",
-                vec![Key::Char('r'), Key::Char('r'), Key::Char('o')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Rebase revision after",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('r'), Key::Char('a'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase revision after",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('a'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase revision after",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('a'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase revision after",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('a'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertAfter,
-                }),
-            ),
-            (
-                "Rebase revision before",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('r'), Key::Char('b'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase revision before",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase revision before",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase revision before",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('b'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::InsertBefore,
-                }),
-            ),
-            (
-                "Rebase revision onto",
-                "Select destination",
-                vec![Key::Char('r'), Key::Char('r'), Key::Char('o'), Key::Enter],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Selection,
-                }),
-            ),
-            (
-                "Rebase revision onto",
-                "Trunk",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('o'),
-                    Key::Char('m'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Trunk,
-                }),
-            ),
-            (
-                "Rebase revision onto",
-                "@",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('o'),
-                    Key::Char('c'),
-                ],
-                CommandTreeNode::new_action(Command::Rebase {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::Onto,
-                    destination: RebaseDestination::Current,
-                }),
-            ),
-            (
-                "Rebase revision onto",
-                "Target",
-                vec![
-                    Key::Char('r'),
-                    Key::Char('r'),
-                    Key::Char('o'),
-                    Key::Char('/'),
-                ],
-                CommandTreeNode::new_action(Command::RebaseTargetFuzzy {
-                    source_type: RebaseSourceType::Revisions,
-                    destination_type: RebaseDestinationType::Onto,
-                }),
-            ),
-            (
-                "Commands",
-                "Restore",
-                vec![Key::Char('R')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Restore",
-                "Changes in selection",
-                vec![Key::Char('R'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::Restore {
-                    mode: RestoreMode::ChangesIn,
-                }),
-            ),
-            (
-                "Restore",
-                "Changes in selection (restore descendants)",
-                vec![Key::Char('R'), Key::Char('d')],
-                CommandTreeNode::new_action(Command::Restore {
-                    mode: RestoreMode::ChangesInRestoreDescendants,
-                }),
-            ),
-            (
-                "Restore",
-                "From selection into @",
-                vec![Key::Char('R'), Key::Char('f')],
-                CommandTreeNode::new_action(Command::Restore {
-                    mode: RestoreMode::From,
-                }),
-            ),
-            (
-                "Restore",
-                "From @ into selection",
-                vec![Key::Char('R'), Key::Char('i')],
-                CommandTreeNode::new_action(Command::Restore {
-                    mode: RestoreMode::Into,
-                }),
-            ),
-            (
-                "Restore",
-                "From selection into destination",
-                vec![Key::Char('R'), Key::Char('R')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Restore into",
-                "Select destination",
-                vec![Key::Char('R'), Key::Char('R'), Key::Enter],
-                CommandTreeNode::new_action(Command::Restore {
-                    mode: RestoreMode::FromInto,
-                }),
-            ),
-            (
-                "Commands",
-                "View",
-                vec![Key::Char('v')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "View",
-                "Selection",
-                vec![Key::Char('v'), Key::Char('v')],
-                CommandTreeNode::new_action(Command::View {
-                    mode: ViewMode::Default,
-                }),
-            ),
-            (
-                "View",
-                "From selection to @",
-                vec![Key::Char('v'), Key::Char('f')],
-                CommandTreeNode::new_action(Command::View {
-                    mode: ViewMode::FromSelection,
-                }),
-            ),
-            (
-                "View",
-                "From trunk to selection",
-                vec![Key::Char('v'), Key::Char('m')],
-                CommandTreeNode::new_action(Command::View {
-                    mode: ViewMode::FromTrunkToSelection,
-                }),
-            ),
-            (
-                "View",
-                "From @ to selection",
-                vec![Key::Char('v'), Key::Char('t')],
-                CommandTreeNode::new_action(Command::View {
-                    mode: ViewMode::ToSelection,
-                }),
-            ),
-            (
-                "View",
-                "From selection to destination",
-                vec![Key::Char('v'), Key::Char('V')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "View to destination",
-                "Select destination",
-                vec![Key::Char('v'), Key::Char('V'), Key::Enter],
-                CommandTreeNode::new_action(Command::View {
-                    mode: ViewMode::FromSelectionToDestination,
-                }),
-            ),
-            (
-                "Commands",
-                "Revert",
-                vec![Key::Char('V')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Revert",
-                "Selection onto @",
-                vec![Key::Char('V'), Key::Char('v')],
-                CommandTreeNode::new_action(Command::Revert {
-                    revision: RevertRevision::Selection,
-                    destination_type: RevertDestinationType::Onto,
-                    destination: RevertDestination::Current,
-                }),
-            ),
-            (
-                "Revert",
-                "Selection onto destination",
-                vec![Key::Char('V'), Key::Char('o')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Revert onto",
-                "Select destination",
-                vec![Key::Char('V'), Key::Char('o'), Key::Enter],
-                CommandTreeNode::new_action(Command::Revert {
-                    revision: RevertRevision::Saved,
-                    destination_type: RevertDestinationType::Onto,
-                    destination: RevertDestination::Selection,
-                }),
-            ),
-            (
-                "Revert",
-                "Selection after destination",
-                vec![Key::Char('V'), Key::Char('a')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Revert after",
-                "Select destination",
-                vec![Key::Char('V'), Key::Char('a'), Key::Enter],
-                CommandTreeNode::new_action(Command::Revert {
-                    revision: RevertRevision::Saved,
-                    destination_type: RevertDestinationType::InsertAfter,
-                    destination: RevertDestination::Selection,
-                }),
-            ),
-            (
-                "Revert",
-                "Selection before destination",
-                vec![Key::Char('V'), Key::Char('b')],
-                CommandTreeNode::new_action_with_children(Command::SaveSelection),
-            ),
-            (
-                "Revert before",
-                "Select destination",
-                vec![Key::Char('V'), Key::Char('b'), Key::Enter],
-                CommandTreeNode::new_action(Command::Revert {
-                    revision: RevertRevision::Saved,
-                    destination_type: RevertDestinationType::InsertBefore,
-                    destination: RevertDestination::Selection,
-                }),
-            ),
-            (
-                "Commands",
-                "Workspace",
-                vec![Key::Char('w')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Workspace",
-                "Add",
-                vec![Key::Char('w'), Key::Char('a')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Workspace add",
-                "By path (name from path)",
-                vec![Key::Char('w'), Key::Char('a'), Key::Char('a')],
-                CommandTreeNode::new_action(Command::WorkspaceAddPathOnly),
-            ),
-            (
-                "Workspace add",
-                "By name and path",
-                vec![Key::Char('w'), Key::Char('a'), Key::Char('n')],
-                CommandTreeNode::new_action(Command::WorkspaceAddNamed),
-            ),
-            (
-                "Workspace",
-                "Forget",
-                vec![Key::Char('w'), Key::Char('f')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Workspace forget",
-                "Current",
-                vec![Key::Char('w'), Key::Char('f'), Key::Char('c')],
-                CommandTreeNode::new_action(Command::WorkspaceForgetCurrent),
-            ),
-            (
-                "Workspace forget",
-                "Target",
-                vec![Key::Char('w'), Key::Char('f'), Key::Char('/')],
-                CommandTreeNode::new_action(Command::WorkspaceForgetFuzzy),
-            ),
-            (
-                "Workspace forget",
-                "All at selected change",
-                vec![Key::Char('w'), Key::Char('f'), Key::Char('f')],
-                CommandTreeNode::new_action(Command::WorkspaceForgetAtSelection),
-            ),
-            (
-                "Workspace",
-                "List",
-                vec![Key::Char('w'), Key::Char('L')],
-                CommandTreeNode::new_action(Command::WorkspaceList),
-            ),
-            (
-                "Workspace",
-                "Rename current",
-                vec![Key::Char('w'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::WorkspaceRename),
-            ),
-            (
-                "Workspace",
-                "Update stale",
-                vec![Key::Char('w'), Key::Char('u')],
-                CommandTreeNode::new_action(Command::WorkspaceUpdateStale),
-            ),
-            (
-                "Commands",
-                "Undo/Redo",
-                vec![Key::Char('u')],
-                CommandTreeNode::new_children(),
-            ),
-            (
-                "Undo",
-                "Undo last operation",
-                vec![Key::Char('u'), Key::Char('u')],
-                CommandTreeNode::new_action(Command::Undo),
-            ),
-            (
-                "Undo",
-                "Redo last operation",
-                vec![Key::Char('u'), Key::Char('r')],
-                CommandTreeNode::new_action(Command::Redo),
-            ),
-        ];
+            ],
+        ),
+    };
+    let mk = |mode, offset| Command::NextPrev {
+        direction,
+        mode,
+        offset,
+    };
+    m.cmd(lower, labels[0], mk(NextPrevMode::Default, false));
+    m.cmd(upper, labels[1], mk(NextPrevMode::Default, true));
+    m.cmd('e', labels[2], mk(NextPrevMode::Edit, false));
+    m.cmd('E', labels[3], mk(NextPrevMode::Edit, true));
+    m.cmd('x', labels[4], mk(NextPrevMode::NoEdit, false));
+    m.cmd('X', labels[5], mk(NextPrevMode::NoEdit, true));
+    m.cmd('c', labels[6], mk(NextPrevMode::Conflict, false));
+}
 
-        let mut tree = Self {
-            root: CommandTreeNode::new_children(),
-            prefix: Vec::new(),
-        };
-        tree.add_children(items);
-        tree
-    }
+fn add_rebase_source(
+    m: &mut MenuBuilder<'_>,
+    key: char,
+    text: &'static str,
+    source_type: RebaseSourceType,
+    group: &'static str,
+    [after_group, before_group, onto_group]: [&'static str; 3],
+) {
+    m.save_then(key, text, group, |m| {
+        for (dest_key, dest_label, dest_group, destination_type) in [
+            (
+                'a',
+                "Insert after",
+                after_group,
+                RebaseDestinationType::InsertAfter,
+            ),
+            (
+                'b',
+                "Insert before",
+                before_group,
+                RebaseDestinationType::InsertBefore,
+            ),
+            ('o', "Onto", onto_group, RebaseDestinationType::Onto),
+        ] {
+            m.menu(dest_key, dest_label, dest_group, |m| {
+                m.action(
+                    Key::Enter,
+                    "Select destination",
+                    Command::Rebase {
+                        source_type,
+                        destination_type,
+                        destination: RebaseDestination::Selection,
+                    },
+                );
+                m.cmd(
+                    'm',
+                    "Trunk",
+                    Command::Rebase {
+                        source_type,
+                        destination_type,
+                        destination: RebaseDestination::Trunk,
+                    },
+                );
+                m.cmd(
+                    'c',
+                    "@",
+                    Command::Rebase {
+                        source_type,
+                        destination_type,
+                        destination: RebaseDestination::Current,
+                    },
+                );
+                m.cmd(
+                    '/',
+                    "Target",
+                    Command::RebaseTargetFuzzy {
+                        source_type,
+                        destination_type,
+                    },
+                );
+            });
+        }
+    });
+}
+
+fn build_bindings() -> CommandTreeNode {
+    let mut root = CommandTreeNode::new_children();
+    let mut m = MenuBuilder {
+        group: "Commands",
+        children: root.children.as_mut().unwrap(),
+    };
+
+    m.menu('a', "Abandon", "Abandon", |m| {
+        m.cmd(
+            'a',
+            "Selection",
+            Command::Abandon {
+                mode: AbandonMode::Default,
+            },
+        );
+        m.cmd(
+            'b',
+            "Selection (retain bookmarks)",
+            Command::Abandon {
+                mode: AbandonMode::RetainBookmarks,
+            },
+        );
+        m.cmd(
+            'd',
+            "Selection (restore descendants)",
+            Command::Abandon {
+                mode: AbandonMode::RestoreDescendants,
+            },
+        );
+    });
+
+    m.menu('A', "Absorb", "Absorb", |m| {
+        m.cmd(
+            'a',
+            "From selection",
+            Command::Absorb {
+                mode: AbsorbMode::Default,
+            },
+        );
+        m.select_dest(
+            'i',
+            "From selection into destination",
+            "Absorb into",
+            "Select destination",
+            Command::Absorb {
+                mode: AbsorbMode::Into,
+            },
+        );
+    });
+
+    m.menu('b', "Bookmark", "Bookmark", |m| {
+        m.cmd(
+            'a',
+            "Advance to selection (skip empty)",
+            Command::BookmarkAdvance { skip_empty: true },
+        );
+        m.cmd(
+            'A',
+            "Advance to selection",
+            Command::BookmarkAdvance { skip_empty: false },
+        );
+        m.cmd('c', "Create at selection", Command::BookmarkCreate);
+        m.menu('L', "List", "Bookmark list", |m| {
+            m.cmd('a', "All", Command::BookmarkListAll);
+            m.cmd('L', "Local only", Command::BookmarkListLocal);
+            m.cmd('t', "Tracked remote", Command::BookmarkListTracked);
+            m.cmd('u', "Untracked remote", Command::BookmarkListUntracked);
+            m.cmd('c', "Conflicted", Command::BookmarkListConflicted);
+        });
+        m.menu('m', "Move", "Bookmark move", |m| {
+            m.select_dest(
+                'm',
+                "Selected bookmark to destination",
+                "Move bookmark to",
+                "Select destination",
+                Command::BookmarkMove,
+            );
+        });
+        m.cmd('r', "Rename", Command::BookmarkRename);
+        m.cmd('t', "Track", Command::BookmarkTrack);
+        m.cmd('u', "Untrack", Command::BookmarkUntrack);
+        m.cmd('d', "Delete", Command::BookmarkDelete);
+        m.cmd(
+            'f',
+            "Forget",
+            Command::BookmarkForget {
+                include_remotes: false,
+            },
+        );
+        m.cmd(
+            'F',
+            "Forget (including remotes)",
+            Command::BookmarkForget {
+                include_remotes: true,
+            },
+        );
+        m.cmd('s', "Set to selection", Command::BookmarkSet);
+    });
+
+    m.cmd('C', "Custom", Command::Custom);
+
+    m.menu('c', "Commit", "Commit", |m| {
+        m.cmd('c', "Selection", Command::Commit);
+    });
+
+    m.menu('d', "Describe", "Describe", |m| {
+        m.cmd('d', "Selection", Command::DescribeInline);
+        m.cmd('D', "Selection in editor", Command::Describe);
+        m.cmd('c', "Clear description", Command::ClearDescription);
+    });
+
+    m.menu('D', "Duplicate", "Duplicate", |m| {
+        m.cmd(
+            'd',
+            "Selection",
+            Command::Duplicate {
+                destination_type: DuplicateDestinationType::Default,
+                destination: DuplicateDestination::Default,
+            },
+        );
+        m.select_dest(
+            'o',
+            "Selection onto destination",
+            "Duplicate onto",
+            "Select destination",
+            Command::Duplicate {
+                destination_type: DuplicateDestinationType::Onto,
+                destination: DuplicateDestination::Selection,
+            },
+        );
+        m.select_dest(
+            'a',
+            "Selection insert after destination",
+            "Duplicate insert after",
+            "Select destination",
+            Command::Duplicate {
+                destination_type: DuplicateDestinationType::InsertAfter,
+                destination: DuplicateDestination::Selection,
+            },
+        );
+        m.select_dest(
+            'b',
+            "Selection insert before destination",
+            "Duplicate insert before",
+            "Select destination",
+            Command::Duplicate {
+                destination_type: DuplicateDestinationType::InsertBefore,
+                destination: DuplicateDestination::Selection,
+            },
+        );
+    });
+
+    m.menu('/', "Select", "Select", |m| {
+        m.cmd('/', "Target", Command::SelectInRevset);
+        m.cmd('b', "Bookmark", Command::SelectByBookmark);
+        m.cmd('d', "Description", Command::SelectByDescription);
+        m.cmd('t', "Tag", Command::SelectByTag);
+    });
+
+    m.menu('e', "Edit", "Edit", |m| {
+        m.cmd('e', "Selection", Command::Edit);
+        m.cmd('/', "Target", Command::EditTarget);
+    });
+
+    m.menu('E', "Evolog", "Evolog", |m| {
+        m.cmd('e', "Selection", Command::Evolog { patch: false });
+        m.cmd('E', "Selection (patch)", Command::Evolog { patch: true });
+    });
+
+    m.menu('f', "File", "File", |m| {
+        m.cmd('t', "Track (enter filepath)", Command::FileTrack);
+        m.cmd(
+            'u',
+            "Untrack selection (must be ignored)",
+            Command::FileUntrack,
+        );
+    });
+
+    m.menu('g', "Git", "Git", |m| {
+        m.menu('f', "Fetch", "Git fetch", |m| {
+            m.cmd(
+                'f',
+                "Default",
+                Command::GitFetch {
+                    mode: GitFetchMode::Default,
+                },
+            );
+            m.cmd(
+                'a',
+                "All remotes",
+                Command::GitFetch {
+                    mode: GitFetchMode::AllRemotes,
+                },
+            );
+            m.cmd(
+                't',
+                "Tracked bookmarks",
+                Command::GitFetch {
+                    mode: GitFetchMode::Tracked,
+                },
+            );
+            m.cmd(
+                'b',
+                "Branch by name",
+                Command::GitFetch {
+                    mode: GitFetchMode::Branch,
+                },
+            );
+            m.cmd(
+                'r',
+                "Remote by name",
+                Command::GitFetch {
+                    mode: GitFetchMode::Remote,
+                },
+            );
+        });
+        m.menu('p', "Push", "Git push", |m| {
+            m.cmd(
+                'p',
+                "Default",
+                Command::GitPush {
+                    mode: GitPushMode::Default,
+                },
+            );
+            m.cmd(
+                'a',
+                "All bookmarks",
+                Command::GitPush {
+                    mode: GitPushMode::All,
+                },
+            );
+            m.cmd(
+                'r',
+                "Bookmarks at selection",
+                Command::GitPush {
+                    mode: GitPushMode::Revision,
+                },
+            );
+            m.cmd(
+                't',
+                "Tracked bookmarks",
+                Command::GitPush {
+                    mode: GitPushMode::Tracked,
+                },
+            );
+            m.cmd(
+                'd',
+                "Deleted bookmarks",
+                Command::GitPush {
+                    mode: GitPushMode::Deleted,
+                },
+            );
+            m.cmd(
+                'c',
+                "New bookmark for selection",
+                Command::GitPush {
+                    mode: GitPushMode::Change,
+                },
+            );
+            m.cmd(
+                'n',
+                "New named bookmark for selection",
+                Command::GitPush {
+                    mode: GitPushMode::Named,
+                },
+            );
+            m.cmd(
+                'b',
+                "Bookmark by name",
+                Command::GitPush {
+                    mode: GitPushMode::Bookmark,
+                },
+            );
+        });
+    });
+
+    m.menu('i', "Interdiff", "Interdiff", |m| {
+        m.cmd(
+            't',
+            "From @ to selection",
+            Command::Interdiff {
+                mode: InterdiffMode::ToSelection,
+            },
+        );
+        m.cmd(
+            'f',
+            "From selection to @",
+            Command::Interdiff {
+                mode: InterdiffMode::FromSelection,
+            },
+        );
+        m.select_dest(
+            'i',
+            "From selection to destination",
+            "Interdiff to destination",
+            "Select destination",
+            Command::Interdiff {
+                mode: InterdiffMode::FromSelectionToDestination,
+            },
+        );
+    });
+
+    m.menu('m', "Metaedit", "Metaedit", |m| {
+        m.cmd(
+            'c',
+            "Update change-id",
+            Command::Metaedit {
+                action: MetaeditAction::UpdateChangeId,
+            },
+        );
+        m.cmd(
+            't',
+            "Update author timestamp to now",
+            Command::Metaedit {
+                action: MetaeditAction::UpdateAuthorTimestamp,
+            },
+        );
+        m.cmd(
+            'a',
+            "Update author to configured user",
+            Command::Metaedit {
+                action: MetaeditAction::UpdateAuthor,
+            },
+        );
+        m.cmd(
+            'A',
+            "Set author",
+            Command::Metaedit {
+                action: MetaeditAction::SetAuthor,
+            },
+        );
+        m.cmd(
+            'T',
+            "Set author timestamp",
+            Command::Metaedit {
+                action: MetaeditAction::SetAuthorTimestamp,
+            },
+        );
+        m.cmd(
+            'r',
+            "Force rewrite",
+            Command::Metaedit {
+                action: MetaeditAction::ForceRewrite,
+            },
+        );
+    });
+
+    m.menu('L', "Log revset", "Log revset", |m| {
+        m.cmd(
+            'd',
+            "Default",
+            Command::SetRevset {
+                mode: SetRevsetMode::Default,
+            },
+        );
+        m.cmd(
+            'D',
+            "Jj default",
+            Command::SetRevset {
+                mode: SetRevsetMode::JjDefault,
+            },
+        );
+        m.cmd(
+            'L',
+            "Custom",
+            Command::SetRevset {
+                mode: SetRevsetMode::Custom,
+            },
+        );
+        m.cmd(
+            'a',
+            "All commits",
+            Command::SetRevset {
+                mode: SetRevsetMode::All,
+            },
+        );
+        m.cmd(
+            'm',
+            "Mutable",
+            Command::SetRevset {
+                mode: SetRevsetMode::Mutable,
+            },
+        );
+        m.cmd(
+            's',
+            "Current stack",
+            Command::SetRevset {
+                mode: SetRevsetMode::Stack,
+            },
+        );
+        m.cmd(
+            'c',
+            "Conflicts",
+            Command::SetRevset {
+                mode: SetRevsetMode::Conflicts,
+            },
+        );
+        m.cmd(
+            'w',
+            "@ ancestry",
+            Command::SetRevset {
+                mode: SetRevsetMode::WorkingCopyAncestry,
+            },
+        );
+        m.cmd(
+            'i',
+            "Mine",
+            Command::SetRevset {
+                mode: SetRevsetMode::Mine,
+            },
+        );
+        m.cmd(
+            'b',
+            "Bookmarks and tags",
+            Command::SetRevset {
+                mode: SetRevsetMode::Bookmarks,
+            },
+        );
+        m.cmd(
+            'r',
+            "Recent",
+            Command::SetRevset {
+                mode: SetRevsetMode::Recent,
+            },
+        );
+    });
+
+    m.menu('n', "New", "New", |m| {
+        m.cmd(
+            'n',
+            "After selection",
+            Command::New {
+                mode: NewMode::Default,
+            },
+        );
+        m.cmd(
+            'a',
+            "After selection (rebase children)",
+            Command::New {
+                mode: NewMode::InsertAfter,
+            },
+        );
+        m.cmd(
+            'b',
+            "Before selection (rebase children)",
+            Command::New {
+                mode: NewMode::Before,
+            },
+        );
+        m.cmd(
+            'm',
+            "After trunk",
+            Command::New {
+                mode: NewMode::AfterTrunk,
+            },
+        );
+        m.cmd('M', "After trunk (sync)", Command::NewAfterTrunkSync);
+        m.cmd('/', "After target", Command::NewAtTarget);
+        m.cmd('r', "After revsets", Command::NewRevsets);
+    });
+
+    m.menu('N', "Next", "Next", |m| {
+        add_next_prev(m, NextPrevDirection::Next);
+    });
+
+    m.cmd('o', "Open", Command::Open);
+    m.cmd('O', "Resolve", Command::Resolve);
+
+    m.menu('p', "Parallelize", "Parallelize", |m| {
+        m.cmd(
+            'p',
+            "Selection with parent",
+            Command::Parallelize {
+                source: ParallelizeSource::Selection,
+            },
+        );
+        m.select_dest(
+            'P',
+            "From selection to destination",
+            "Parallelize range",
+            "Select destination",
+            Command::Parallelize {
+                source: ParallelizeSource::Range,
+            },
+        );
+        m.cmd(
+            'r',
+            "Revset",
+            Command::Parallelize {
+                source: ParallelizeSource::Revset,
+            },
+        );
+    });
+
+    m.menu('P', "Previous", "Previous", |m| {
+        add_next_prev(m, NextPrevDirection::Prev);
+    });
+
+    m.menu('s', "Squash", "Squash", |m| {
+        m.cmd(
+            's',
+            "Selection into parent",
+            Command::Squash {
+                mode: SquashMode::Default,
+            },
+        );
+        m.select_dest(
+            'i',
+            "Selection into destination",
+            "Squash into",
+            "Select destination",
+            Command::Squash {
+                mode: SquashMode::Into,
+            },
+        );
+    });
+
+    m.menu('S', "Split", "Split", |m| {
+        m.cmd(
+            's',
+            "Selection",
+            Command::Split {
+                destination_type: SplitDestinationType::Default,
+                destination: SplitDestination::Default,
+                parallel: false,
+            },
+        );
+        m.cmd('c', "Custom", Command::SplitCustom);
+        m.cmd(
+            'S',
+            "Selection (parallel)",
+            Command::Split {
+                destination_type: SplitDestinationType::Default,
+                destination: SplitDestination::Default,
+                parallel: true,
+            },
+        );
+        for (key, text, group, dest_text, destination_type, parallel) in [
+            (
+                'o',
+                "Selection onto destination",
+                "Split onto",
+                "Select destination",
+                SplitDestinationType::Onto,
+                false,
+            ),
+            (
+                'a',
+                "Selection after destination",
+                "Split after",
+                "Select destination",
+                SplitDestinationType::InsertAfter,
+                false,
+            ),
+            (
+                'b',
+                "Selection before destination",
+                "Split before",
+                "Select destination",
+                SplitDestinationType::InsertBefore,
+                false,
+            ),
+            (
+                'O',
+                "Selection onto destination (parallel)",
+                "Split onto",
+                "Select destination (parallel)",
+                SplitDestinationType::Onto,
+                true,
+            ),
+            (
+                'A',
+                "Selection after destination (parallel)",
+                "Split after",
+                "Select destination (parallel)",
+                SplitDestinationType::InsertAfter,
+                true,
+            ),
+            (
+                'B',
+                "Selection before destination (parallel)",
+                "Split before",
+                "Select destination (parallel)",
+                SplitDestinationType::InsertBefore,
+                true,
+            ),
+        ] {
+            m.select_dest(
+                key,
+                text,
+                group,
+                dest_text,
+                Command::Split {
+                    destination_type,
+                    destination: SplitDestination::Selection,
+                    parallel,
+                },
+            );
+        }
+    });
+
+    m.cmd('t', "Status", Command::Status);
+
+    m.menu('G', "Sign", "Sign", |m| {
+        m.cmd(
+            's',
+            "Selection",
+            Command::Sign {
+                action: SignAction::Sign,
+                range: false,
+            },
+        );
+        m.select_dest(
+            'G',
+            "From selection to destination",
+            "Sign range",
+            "Select destination",
+            Command::Sign {
+                action: SignAction::Sign,
+                range: true,
+            },
+        );
+        m.cmd(
+            'u',
+            "Unsign selection",
+            Command::Sign {
+                action: SignAction::Unsign,
+                range: false,
+            },
+        );
+        m.select_dest(
+            'U',
+            "Unsign from selection to destination",
+            "Unsign range",
+            "Select destination",
+            Command::Sign {
+                action: SignAction::Unsign,
+                range: true,
+            },
+        );
+    });
+
+    m.menu('y', "Simplify parents", "Simplify parents of", |m| {
+        m.cmd(
+            'y',
+            "Selection",
+            Command::SimplifyParents {
+                mode: SimplifyParentsMode::Revisions,
+            },
+        );
+        m.cmd(
+            'Y',
+            "Selection with descendants",
+            Command::SimplifyParents {
+                mode: SimplifyParentsMode::Source,
+            },
+        );
+    });
+
+    m.menu('r', "Rebase", "Rebase", |m| {
+        add_rebase_source(
+            m,
+            'b',
+            "Selected branch",
+            RebaseSourceType::Branch,
+            "Rebase branch",
+            [
+                "Rebase branch after",
+                "Rebase branch before",
+                "Rebase branch onto",
+            ],
+        );
+        m.cmd(
+            'm',
+            "Selected branch onto trunk",
+            Command::RebaseSelectedBranchOntoTrunk,
+        );
+        m.cmd(
+            'M',
+            "Selected branch onto trunk (sync)",
+            Command::RebaseSelectedBranchOntoTrunkSync,
+        );
+        add_rebase_source(
+            m,
+            's',
+            "Selected source",
+            RebaseSourceType::Source,
+            "Rebase source",
+            [
+                "Rebase source after",
+                "Rebase source before",
+                "Rebase source onto",
+            ],
+        );
+        add_rebase_source(
+            m,
+            'r',
+            "Selected revision",
+            RebaseSourceType::Revisions,
+            "Rebase revision",
+            [
+                "Rebase revision after",
+                "Rebase revision before",
+                "Rebase revision onto",
+            ],
+        );
+        m.cmd('c', "Custom", Command::RebaseCustom);
+    });
+
+    m.menu('R', "Restore", "Restore", |m| {
+        m.cmd(
+            'r',
+            "Changes in selection",
+            Command::Restore {
+                mode: RestoreMode::ChangesIn,
+            },
+        );
+        m.cmd(
+            'd',
+            "Changes in selection (restore descendants)",
+            Command::Restore {
+                mode: RestoreMode::ChangesInRestoreDescendants,
+            },
+        );
+        m.cmd(
+            'f',
+            "From selection into @",
+            Command::Restore {
+                mode: RestoreMode::From,
+            },
+        );
+        m.cmd(
+            'i',
+            "From @ into selection",
+            Command::Restore {
+                mode: RestoreMode::Into,
+            },
+        );
+        m.select_dest(
+            'R',
+            "From selection into destination",
+            "Restore into",
+            "Select destination",
+            Command::Restore {
+                mode: RestoreMode::FromInto,
+            },
+        );
+    });
+
+    m.menu('v', "View", "View", |m| {
+        m.cmd(
+            'v',
+            "Selection",
+            Command::View {
+                mode: ViewMode::Default,
+            },
+        );
+        m.cmd(
+            'f',
+            "From selection to @",
+            Command::View {
+                mode: ViewMode::FromSelection,
+            },
+        );
+        m.cmd(
+            'm',
+            "From trunk to selection",
+            Command::View {
+                mode: ViewMode::FromTrunkToSelection,
+            },
+        );
+        m.cmd(
+            't',
+            "From @ to selection",
+            Command::View {
+                mode: ViewMode::ToSelection,
+            },
+        );
+        m.select_dest(
+            'V',
+            "From selection to destination",
+            "View to destination",
+            "Select destination",
+            Command::View {
+                mode: ViewMode::FromSelectionToDestination,
+            },
+        );
+    });
+
+    m.menu('V', "Revert", "Revert", |m| {
+        m.cmd(
+            'v',
+            "Selection onto @",
+            Command::Revert {
+                revision: RevertRevision::Selection,
+                destination_type: RevertDestinationType::Onto,
+                destination: RevertDestination::Current,
+            },
+        );
+        for (key, text, group, destination_type) in [
+            (
+                'o',
+                "Selection onto destination",
+                "Revert onto",
+                RevertDestinationType::Onto,
+            ),
+            (
+                'a',
+                "Selection after destination",
+                "Revert after",
+                RevertDestinationType::InsertAfter,
+            ),
+            (
+                'b',
+                "Selection before destination",
+                "Revert before",
+                RevertDestinationType::InsertBefore,
+            ),
+        ] {
+            m.select_dest(
+                key,
+                text,
+                group,
+                "Select destination",
+                Command::Revert {
+                    revision: RevertRevision::Saved,
+                    destination_type,
+                    destination: RevertDestination::Selection,
+                },
+            );
+        }
+    });
+
+    m.menu('w', "Workspace", "Workspace", |m| {
+        m.menu('a', "Add", "Workspace add", |m| {
+            m.cmd(
+                'a',
+                "By path (name from path)",
+                Command::WorkspaceAddPathOnly,
+            );
+            m.cmd('n', "By name and path", Command::WorkspaceAddNamed);
+        });
+        m.menu('f', "Forget", "Workspace forget", |m| {
+            m.cmd('c', "Current", Command::WorkspaceForgetCurrent);
+            m.cmd('/', "Target", Command::WorkspaceForgetFuzzy);
+            m.cmd(
+                'f',
+                "All at selected change",
+                Command::WorkspaceForgetAtSelection,
+            );
+        });
+        m.cmd('L', "List", Command::WorkspaceList);
+        m.cmd('r', "Rename current", Command::WorkspaceRename);
+        m.cmd('u', "Update stale", Command::WorkspaceUpdateStale);
+    });
+
+    m.menu('u', "Undo/Redo", "Undo", |m| {
+        m.cmd('u', "Undo last operation", Command::Undo);
+        m.cmd('r', "Redo last operation", Command::Redo);
+    });
+
+    root
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AbsorbMode, Command, CommandTree, Key};
+    use super::{
+        AbsorbMode, Command, CommandTree, Key, RebaseDestination, RebaseDestinationType,
+        RebaseSourceType,
+    };
 
     #[test]
     fn unbound_suffix_keeps_the_destination_prompt_until_confirmation_or_cancellation() {
@@ -2184,5 +1208,25 @@ mod tests {
             }
             assert!(tree.press(Key::Enter).is_none());
         }
+    }
+
+    #[test]
+    fn nested_rebase_bindings_build_without_duplicates() {
+        let mut tree = CommandTree::new();
+        assert!(tree.press(Key::Char('r')).unwrap().children.is_some());
+        assert_eq!(
+            tree.press(Key::Char('b')).unwrap().action,
+            Some(Command::SaveSelection)
+        );
+        assert!(tree.press(Key::Char('o')).unwrap().children.is_some());
+        assert_eq!(
+            tree.press(Key::Char('m')).unwrap().action,
+            Some(Command::Rebase {
+                source_type: RebaseSourceType::Branch,
+                destination_type: RebaseDestinationType::Onto,
+                destination: RebaseDestination::Trunk,
+            })
+        );
+        assert!(!tree.is_pending());
     }
 }

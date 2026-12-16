@@ -1,11 +1,22 @@
-use crate::{input::TextInput, tui::Tui, view::view};
-use anyhow::{Context, Result, bail};
-use majjit_core::{Request, Session, Worker, WorkerEvent, command::Command, fixture};
-use ratatui::{Terminal, backend::TestBackend, style::Modifier};
-use std::{
-    process::{ExitStatus, Output},
-    time::Duration,
+use crate::{
+    help::Menu,
+    input::TextInput,
+    tui::Tui,
+    view::{build_highlighted_line, view},
 };
+use anyhow::{Context, Result, bail};
+use crossterm::event::KeyCode;
+use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use majjit_core::{
+    CommandResult, Request, Session, Worker, WorkerEvent, command::Command, fixture,
+};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    style::{Color, Modifier},
+    text::Text,
+};
+use std::time::Duration;
 
 fn next_event(worker: &mut Worker) -> Result<WorkerEvent> {
     worker
@@ -71,10 +82,10 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
     let WorkerEvent::RunJj(_, reply) = next_event(&mut worker)? else {
         bail!("expected jj to run");
     };
-    reply.send(Ok(Output {
-        status: ExitStatus::default(),
-        stdout: Vec::new(),
-        stderr: b"\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".to_vec(),
+    reply.send(Ok(CommandResult {
+        success: true,
+        stdout: String::new(),
+        stderr: "\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".into(),
     }))?;
     tui.sync(ready(&mut worker)?, false);
     assert!(!tui.running);
@@ -102,6 +113,36 @@ fn filtered_target_selects_the_matching_change_not_the_filtered_row() -> Result<
         Some("zzzzzzzz")
     );
     Ok(())
+}
+
+#[test]
+fn fuzzy_highlight_handles_multibyte_utf8_characters() {
+    let text = "→ café 🦀 parser";
+    let (_, indices) = SkimMatcherV2::default()
+        .fuzzy_indices(text, "cafpar")
+        .unwrap();
+    let line = build_highlighted_line(Color::DarkGray, text, &indices, true);
+    assert_eq!(line.to_string(), format!("> {text}"));
+    let highlighted: String = line
+        .spans
+        .iter()
+        .skip(1)
+        .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(highlighted, "cafpar");
+}
+
+#[test]
+fn menu_replaces_unbound_suffix_without_duplicating_lines() {
+    let mut menu = Some(Menu::help(Text::from("Submenu")));
+    Menu::set_unbound(&mut menu, KeyCode::Char('x'), false);
+    assert_eq!(menu.as_ref().unwrap().text().lines.len(), 3);
+    Menu::set_unbound(&mut menu, KeyCode::Char('y'), false);
+    assert_eq!(menu.as_ref().unwrap().text().lines.len(), 3);
+    assert!(menu.as_ref().unwrap().text().to_string().contains("'y'"));
+    Menu::set_unbound(&mut menu, KeyCode::Char('z'), true);
+    assert_eq!(menu.as_ref().unwrap().text().lines.len(), 1);
 }
 
 #[test]

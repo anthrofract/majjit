@@ -54,7 +54,8 @@ fn render_layout(tui: &Tui, area: Rect) -> std::rc::Rc<[Rect]> {
         let base_height = 3 + fuzzy_lines + divider;
         base_height.min(area.height / 2)
     } else if let Some(info_list) = tui.info_list() {
-        info_list.lines.len() as u16 + 2 + u16::from(tui.running)
+        let desired = info_list.lines.len() as u16 + 2 + u16::from(tui.running);
+        desired.min(area.height.saturating_sub(4))
     } else {
         0
     };
@@ -210,7 +211,7 @@ fn render_fuzzy_candidates(
     }
 }
 
-fn build_highlighted_line<'a>(
+pub(crate) fn build_highlighted_line<'a>(
     selection_color: Color,
     text: &str,
     match_positions: &[usize],
@@ -226,43 +227,39 @@ fn build_highlighted_line<'a>(
         .add_modifier(Modifier::BOLD);
 
     let mut spans = Vec::new();
-    let mut last_end = 0;
-
-    for &pos in match_positions {
-        if pos > text.len() {
-            continue;
-        }
-        let ch_len = text[pos..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(0);
-        if ch_len == 0 {
-            continue;
-        }
-        if pos > last_end {
-            spans.push(Span::styled(text[last_end..pos].to_string(), base_style));
-        }
-        spans.push(Span::styled(
-            text[pos..pos + ch_len].to_string(),
-            match_style,
-        ));
-        last_end = pos + ch_len;
-    }
-    if last_end < text.len() {
-        spans.push(Span::styled(text[last_end..].to_string(), base_style));
-    }
-
     if is_selected {
-        let indicator = Span::styled(
+        spans.push(Span::styled(
             "> ",
             Style::default()
                 .fg(FUZZY_HIGHLIGHT_COLOR)
                 .add_modifier(Modifier::BOLD),
-        );
-        spans.insert(0, indicator);
+        ));
     } else {
-        spans.insert(0, Span::raw("  "));
+        spans.push(Span::raw("  "));
+    }
+
+    // SkimMatcherV2::fuzzy_indices returns character indices, not byte offsets
+    let mut positions = match_positions.iter().copied().peekable();
+    let mut last_end = 0;
+    for (char_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+        while positions.peek().is_some_and(|&pos| pos < char_idx) {
+            positions.next();
+        }
+        if positions.peek() == Some(&char_idx) {
+            positions.next();
+            if byte_idx > last_end {
+                spans.push(Span::styled(
+                    text[last_end..byte_idx].to_string(),
+                    base_style,
+                ));
+            }
+            let end = byte_idx + ch.len_utf8();
+            spans.push(Span::styled(text[byte_idx..end].to_string(), match_style));
+            last_end = end;
+        }
+    }
+    if last_end < text.len() {
+        spans.push(Span::styled(text[last_end..].to_string(), base_style));
     }
 
     Line::from(spans)
