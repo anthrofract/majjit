@@ -15,7 +15,6 @@ use crate::update::update;
 use anyhow::Result;
 use clap::Parser;
 use majjit_core::{DEFAULT_REVSET, OperationMonitor, Worker};
-use std::sync::Arc;
 use terminal::Terminal;
 
 #[derive(Parser, Debug)]
@@ -45,23 +44,16 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = Args::parse();
-    let terminal = Arc::new(Terminal::new()?);
-    let editor = terminal.clone();
-    let pager = terminal.clone();
-    let worker = Worker::start(
-        args.repository,
-        args.revisions,
-        move |file| editor.open_file(file),
-        move |effect| pager.run_jj(effect),
-    )?;
-    let mut session = terminal.wait(&worker, None)?;
+    let mut terminal = Terminal::new()?;
+    let mut worker = Worker::start(args.repository, args.revisions)?;
+    let mut session = terminal.wait(&mut worker, None)?;
     let operations = OperationMonitor::start(session.repository())?;
     let mut tui = Tui::new(&mut session, terminal.query_color_palette().as_ref());
     while !tui.quit {
         terminal.draw(&mut tui)?;
         if let Some(request) = update(&mut tui, &mut session, &operations)? {
             worker.submit(session, request)?;
-            session = terminal.wait(&worker, Some(&mut tui))?;
+            session = terminal.wait(&mut worker, Some(&mut tui))?;
             tui.sync(&mut session, false);
         }
     }

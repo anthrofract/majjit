@@ -10,6 +10,7 @@ test-fixtures = []
 [dependencies]
 anyhow.workspace = true
 anstyle = "1.0.15"
+crossbeam-channel = "0.5.17"
 indexmap.workspace = true
 regex = "1.13.2"
 shell-words = "1.1.1"

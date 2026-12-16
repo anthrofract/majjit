@@ -109,12 +109,12 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
     ])?;
 
     model.process_jj_command_queue(|effect| {
-        assert!(matches!(effect, JjEffect::Interactive(_)));
-        Ok(Output {
+        assert!(matches!(effect.as_ref(), JjEffect::Interactive(_)));
+        Ok(Some(Output {
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: b"\x1b[1mUpdated description\x1b[0m\n".to_vec(),
-        })
+        }))
     })?;
     let describe = (
         "describe qpzmwktr".to_string(),
@@ -126,12 +126,12 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
     );
 
     model.process_jj_command_queue(|effect| {
-        assert!(matches!(effect, JjEffect::View(_)));
-        Ok(Output {
+        assert!(matches!(effect.as_ref(), JjEffect::View(_)));
+        Ok(Some(Output {
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: b"Workspace is clean\n".to_vec(),
-        })
+        }))
     })?;
     let status = ("status".to_string(), "Workspace is clean\n");
     assert_eq!(command_feedback(&model), (vec![describe, status], None));
@@ -201,11 +201,11 @@ fn a_failed_command_drops_the_rest_of_the_queue_and_shows_its_error() -> Result<
         JjEffect::jj_status(model.global_args.clone()).into(),
     ])?;
     model.process_jj_command_queue(|_| {
-        Ok(Output {
+        Ok(Some(Output {
             status: ExitStatus::from_raw(1 << 8),
             stdout: Vec::new(),
             stderr: b"Error: Commit abc12345 is immutable\n".to_vec(),
-        })
+        }))
     })?;
 
     assert_eq!(
@@ -228,13 +228,16 @@ fn a_diff_line_in_the_working_copy_acts_on_its_file() -> Result<()> {
     let line = first_visible(&session, |id| id.kind() == NodeKind::Line);
     session.select(line);
 
+    session.dispatch(Command::Open, |_| Ok(None))?;
+    assert!(matches!(session.info(), Some(Info::Message("Cancelled"))));
+
     let mut opened = None;
     session.dispatch(Command::Open, |file| {
         let FileToOpen::WorkingCopy(path) = file else {
             panic!("Expected the working copy file");
         };
-        opened = Some(path.to_path_buf());
-        Ok(())
+        opened = Some(path);
+        Ok(Some(()))
     })?;
     assert_eq!(opened, Some(Path::new("demo").join("src/new.rs")));
     assert!(matches!(

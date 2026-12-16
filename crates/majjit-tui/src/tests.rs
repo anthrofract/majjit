@@ -47,11 +47,11 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
     }
 
     session.process_jj_command_queue(|_| {
-        Ok(Output {
+        Ok(Some(Output {
             status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: b"\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".to_vec(),
-        })
+        }))
     })?;
     tui.sync(&mut session, false);
     assert!(!tui.running);

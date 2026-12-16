@@ -13,7 +13,11 @@ use crate::{
     shell_out::{GlobalArgs, JjCommand, JjCommandError, JjEffect, QueuedJjCommand},
 };
 use anyhow::Result;
-use std::{path::Path, process::Output};
+use std::{
+    path::{Path, PathBuf},
+    process::Output,
+    sync::Arc,
+};
 
 #[cfg(test)]
 mod tests;
@@ -64,13 +68,14 @@ struct PendingPrompt {
 
 type OnSubmit = Box<dyn FnOnce(&mut Session, String) -> Result<()> + Send>;
 
-pub enum FileToOpen<'a> {
-    WorkingCopy(&'a Path),
+#[derive(Debug)]
+pub enum FileToOpen {
+    WorkingCopy(PathBuf),
     Revision {
-        path: &'a Path,
-        change_id: &'a str,
-        commit_id: &'a str,
-        contents: &'a str,
+        path: PathBuf,
+        change_id: String,
+        commit_id: Arc<str>,
+        contents: String,
     },
 }
 
@@ -181,10 +186,11 @@ impl Session {
         std::mem::take(&mut self.changes)
     }
 
+    /// Return `Ok(None)` from `open` if the frontend cancels opening the file
     pub fn dispatch(
         &mut self,
         command: Command,
-        open: impl FnOnce(FileToOpen<'_>) -> Result<()>,
+        open: impl FnOnce(FileToOpen) -> Result<Option<()>>,
     ) -> Result<()> {
         match command {
             Command::Refresh => self.refresh(),
@@ -874,32 +880,37 @@ impl Session {
         Ok(())
     }
 
-    fn open_file(&mut self, open: impl FnOnce(FileToOpen<'_>) -> Result<()>) -> Result<()> {
+    fn open_file(&mut self, open: impl FnOnce(FileToOpen) -> Result<Option<()>>) -> Result<()> {
         let (Some(commit), Some(file_path)) =
             (self.selected_commit(), self.get_selected_file_path())
         else {
             return self.invalid_selection();
         };
 
-        if commit.current_working_copy {
-            let full_path = Path::new(&self.global_args.repository).join(file_path);
-            open(FileToOpen::WorkingCopy(&full_path))?;
-            self.show_message(format!("Opened {file_path}"));
-            return Ok(());
+        let file = if commit.current_working_copy {
+            FileToOpen::WorkingCopy(Path::new(&self.global_args.repository).join(file_path))
+        } else {
+            FileToOpen::Revision {
+                path: file_path.into(),
+                change_id: commit.change_id.clone(),
+                commit_id: commit.commit_id.clone(),
+                contents: JjCommand::jj_file_show(
+                    &commit.commit_id,
+                    file_path,
+                    self.global_args.clone(),
+                )
+                .run()?,
+            }
+        };
+        if open(file)?.is_none() {
+            self.clear();
+            return self.cancelled();
         }
-
-        let change_id = &commit.change_id;
-        let commit_id = &commit.commit_id;
-        let contents =
-            JjCommand::jj_file_show(commit_id, file_path, self.global_args.clone()).run()?;
-
-        open(FileToOpen::Revision {
-            path: Path::new(file_path),
-            change_id,
-            commit_id,
-            contents: &contents,
-        })?;
-        self.show_message(format!("Opened {file_path} @ {change_id} (read-only copy)"));
+        self.show_message(if commit.current_working_copy {
+            format!("Opened {file_path}")
+        } else {
+            format!("Opened {file_path} @ {} (read-only copy)", commit.change_id)
+        });
         Ok(())
     }
 
@@ -2091,9 +2102,10 @@ impl Session {
         self.set_info(Some(InfoState::Finished(output)));
     }
 
+    /// Run one queue step. `Ok(None)` from the frontend cancels the remaining queue.
     pub fn process_jj_command_queue(
         &mut self,
-        run_effect: impl FnOnce(&JjEffect) -> Result<Output>,
+        run_effect: impl FnOnce(Arc<JjEffect>) -> Result<Option<Output>>,
     ) -> Result<()> {
         if self.queued_jj_commands.is_empty() {
             return Ok(());
@@ -2107,7 +2119,11 @@ impl Session {
         };
 
         match result {
-            Ok(output) => {
+            Ok(None) => {
+                self.clear();
+                return self.cancelled();
+            }
+            Ok(Some(output)) => {
                 self.command_output.push(record(output));
                 if self.queued_jj_commands.is_empty() {
                     if cmd.sync()

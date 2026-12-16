@@ -8,7 +8,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use majjit_core::{FileToOpen, JjEffect, Session, Worker};
+use majjit_core::{FileToOpen, JjEffect, Session, Worker, WorkerEvent};
 use ratatui::backend::CrosstermBackend;
 use std::{
     env,
@@ -16,30 +16,26 @@ use std::{
     panic,
     path::Path,
     process::{Command, Output, Stdio},
-    sync::Mutex,
     time::Duration,
 };
 use terminal_colorsaurus::{ColorPalette, QueryOptions};
 
 pub struct Terminal {
-    backend: Mutex<ratatui::Terminal<CrosstermBackend<Stdout>>>,
+    backend: ratatui::Terminal<CrosstermBackend<Stdout>>,
 }
 
 impl Terminal {
     pub fn new() -> Result<Self> {
         install_panic_hook();
         let terminal = Self {
-            backend: Mutex::new(ratatui::Terminal::new(CrosstermBackend::new(stdout()))?),
+            backend: ratatui::Terminal::new(CrosstermBackend::new(stdout()))?,
         };
         terminal.enter()?;
         Ok(terminal)
     }
 
-    pub fn draw(&self, tui: &mut Tui) -> Result<()> {
-        self.backend
-            .lock()
-            .unwrap()
-            .draw(|frame| view(tui, frame))?;
+    pub fn draw(&mut self, tui: &mut Tui) -> Result<()> {
+        self.backend.draw(|frame| view(tui, frame))?;
         Ok(())
     }
 
@@ -47,29 +43,37 @@ impl Terminal {
         terminal_colorsaurus::color_palette(QueryOptions::default()).ok()
     }
 
-    pub fn wait(&self, worker: &Worker, mut tui: Option<&mut Tui>) -> Result<Box<Session>> {
+    pub fn wait(&mut self, worker: &mut Worker, mut tui: Option<&mut Tui>) -> Result<Box<Session>> {
         loop {
-            let ready = worker.wait_timeout(Duration::from_millis(80))?;
-            // Editors and pagers have exclusive use of the terminal while running
-            let mut terminal = self.backend.lock().unwrap();
-            let mut resized = false;
+            let event = worker.wait_timeout(Duration::from_millis(80))?;
+            // Input typed while waiting, or meant for an editor or pager, is discarded
+            let mut redraw = false;
             while event::poll(Duration::ZERO)? {
-                resized |= matches!(event::read()?, event::Event::Resize(..));
+                redraw |= matches!(event::read()?, event::Event::Resize(..));
             }
-            if let Some(session) = ready {
-                return Ok(session);
+            match event {
+                Some(WorkerEvent::Ready(session)) => return Ok(session),
+                Some(WorkerEvent::OpenFile(file, reply)) => {
+                    reply.send(self.with_suspended(|| Self::open_file(file))?)?;
+                    redraw = true;
+                }
+                Some(WorkerEvent::RunJj(effect, reply)) => {
+                    reply.send(self.with_suspended(|| Self::run_jj(&effect))?)?;
+                    redraw = true;
+                }
+                None => {}
             }
             if let Some(tui) = &mut tui
-                && (tui.running || resized)
+                && (tui.running || redraw)
             {
-                terminal.draw(|frame| view(tui, frame))?;
+                self.draw(tui)?;
             }
         }
     }
 
-    pub fn open_file(&self, file: FileToOpen<'_>) -> Result<()> {
+    fn open_file(file: FileToOpen) -> Result<()> {
         match file {
-            FileToOpen::WorkingCopy(path) => self.open_in_editor(path),
+            FileToOpen::WorkingCopy(path) => Self::open_in_editor(&path),
             FileToOpen::Revision {
                 path,
                 change_id,
@@ -84,12 +88,12 @@ impl Terminal {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::write(&target_path, contents)?;
-                self.open_in_editor(&target_path)
+                Self::open_in_editor(&target_path)
             }
         }
     }
 
-    pub fn run_jj(&self, effect: &JjEffect) -> Result<Output> {
+    fn run_jj(effect: &JjEffect) -> Result<Output> {
         let spec = match effect {
             JjEffect::View(spec) | JjEffect::Interactive(spec) => spec,
         };
@@ -99,12 +103,12 @@ impl Terminal {
             "ui.streampager.interface=full-screen-clear-output",
         ]);
         command.stdin(Stdio::inherit()).stdout(Stdio::inherit());
-        self.with_suspended(|| command.output())
+        Ok(command.output()?)
     }
 
-    fn open_in_editor(&self, path: &Path) -> Result<()> {
+    fn open_in_editor(path: &Path) -> Result<()> {
         let editor = env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-        let status = self.with_suspended(|| Command::new(&editor).arg(path).status())?;
+        let status = Command::new(&editor).arg(path).status()?;
         if !status.success() {
             anyhow::bail!(
                 "'{editor}' exited with status {status} for '{}'",
@@ -114,11 +118,11 @@ impl Terminal {
         Ok(())
     }
 
-    fn with_suspended<T>(&self, operation: impl FnOnce() -> std::io::Result<T>) -> Result<T> {
-        let mut terminal = self.backend.lock().unwrap();
-        let result = leave_terminal().and_then(|()| operation());
+    /// Restores the terminal even when the operation fails to launch.
+    fn with_suspended<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T> {
+        let result = leave_terminal().map(|()| operation());
         self.enter()?;
-        terminal.clear()?;
+        self.backend.clear()?;
         Ok(result?)
     }
 

@@ -1,10 +1,18 @@
 use crate::{
-    CommandOutput, FileToOpen, Info, JjEffect, NodeKind, Request, Session, Worker,
+    CommandOutput, FileToOpen, Info, JjEffect, NodeKind, Reply, Request, Session, Worker,
+    WorkerEvent,
     command::{Command, RestoreMode, SetRevsetMode, ViewMode},
     prompt::{Answer, PromptKind},
 };
 use anyhow::{Result, anyhow, bail, ensure};
-use std::{env, fs, path::Path, process::Command as Process, sync::mpsc, thread, time::Duration};
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command as Process, Output},
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 // Start outside the workspace with a private jj config for each test
 pub(crate) fn isolate(command: &mut Process, repo: &Path) {
@@ -50,48 +58,74 @@ fn step(session: &mut Session) -> Result<()> {
     session.process_jj_command_queue(|effect| bail!("Unexpected frontend effect: {effect:?}"))
 }
 
-fn wait(worker: &Worker) -> Result<Box<Session>> {
+fn start(repo: &Path) -> Result<Worker> {
+    Worker::start(repo.to_str().unwrap().into(), "::@".into())
+}
+
+fn next_event(worker: &mut Worker) -> Result<WorkerEvent> {
     worker
         .wait_timeout(Duration::from_secs(5))?
         .ok_or_else(|| anyhow!("Worker timed out"))
 }
 
+fn ready(worker: &mut Worker) -> Result<Box<Session>> {
+    let WorkerEvent::Ready(session) = next_event(worker)? else {
+        bail!("Expected the session");
+    };
+    Ok(session)
+}
+
+/// Dispatches through the worker, failing on errors it reports in the info area
+fn run(worker: &mut Worker, session: Box<Session>, command: Command) -> Result<Box<Session>> {
+    worker.submit(session, Request::Dispatch(command))?;
+    let session = ready(worker)?;
+    if let Some(Info::Error(e)) = session.info() {
+        bail!("{e}");
+    }
+    Ok(session)
+}
+
+/// Queues a view and processes it, leaving its jj effect pending
+fn pending_view(
+    worker: &mut Worker,
+    session: Box<Session>,
+) -> Result<(Arc<JjEffect>, Reply<Output>)> {
+    let view = Command::View {
+        mode: ViewMode::Default,
+    };
+    worker.submit(session, Request::Dispatch(view))?;
+    let session = ready(worker)?;
+    worker.submit(session, Request::ProcessQueue)?;
+    let WorkerEvent::RunJj(effect, reply) = next_event(worker)? else {
+        bail!("Expected a jj effect");
+    };
+    Ok((effect, reply))
+}
+
 #[test]
-fn worker_runs_effects_on_its_own_thread_and_recovers_from_errors() -> Result<()> {
+fn worker_holds_the_session_until_the_frontend_replies() -> Result<()> {
     in_repo(|repo| {
-        let (gate, outcomes) = mpsc::channel::<Result<()>>();
-        let caller = thread::current().id();
-        let worker = Worker::start(
-            repo.to_str().unwrap().into(),
-            "::@".into(),
-            |_| bail!("Unexpected file open"),
-            move |effect| {
-                assert_ne!(thread::current().id(), caller);
-                outcomes.recv_timeout(Duration::from_secs(5))??;
-                let JjEffect::View(spec) = effect else {
-                    bail!("Expected a view")
-                };
-                Ok(spec.command(&[]).output()?)
-            },
-        )?;
-        let mut session = wait(&worker)?;
-        for result in [Err(anyhow!("viewer failed")), Ok(())] {
-            let view = Command::View {
-                mode: ViewMode::Default,
-            };
-            worker.submit(session, Request::Dispatch(view))?;
-            worker.submit(wait(&worker)?, Request::ProcessQueue)?;
-            assert!(worker.wait_timeout(Duration::ZERO)?.is_none());
-            let failed = result.is_err();
-            gate.send(result)?;
-            session = wait(&worker)?;
-            assert_eq!(
-                matches!(session.info(), Some(Info::Error(e)) if e.contains("viewer failed")),
-                failed
-            );
-        }
+        let mut worker = start(repo)?;
+        let session = ready(&mut worker)?;
+
+        let (_, reply) = pending_view(&mut worker, session)?;
+        assert!(worker.wait_timeout(Duration::ZERO)?.is_none());
+        reply.send(Err(anyhow!("viewer failed")))?;
+        let session = ready(&mut worker)?;
+        assert!(matches!(session.info(), Some(Info::Error(e)) if e.contains("viewer failed")));
+
+        let (_, reply) = pending_view(&mut worker, session)?;
+        drop(reply);
+        let session = ready(&mut worker)?;
+        assert!(matches!(session.info(), Some(Info::Message("Cancelled"))));
+
+        let (effect, reply) = pending_view(&mut worker, session)?;
+        let JjEffect::View(spec) = effect.as_ref() else {
+            bail!("Expected a view");
+        };
+        reply.send(Ok(spec.command(&[]).output()?))?;
         assert!(matches!(
-            session.info(),
+            ready(&mut worker)?.info(),
             Some(Info::Commands { running: None, .. })
         ));
         Ok(())
@@ -101,14 +135,26 @@ fn worker_runs_effects_on_its_own_thread_and_recovers_from_errors() -> Result<()
 #[test]
 fn worker_reports_startup_failure_and_stops() -> Result<()> {
     in_repo(|repo| {
-        let worker = Worker::start(
-            repo.join("missing").to_str().unwrap().into(),
-            "::@".into(),
-            |_| bail!("Unexpected file open"),
-            |effect| bail!("Unexpected frontend effect: {effect:?}"),
-        )?;
+        let mut worker = start(&repo.join("missing"))?;
         assert!(worker.wait_timeout(Duration::from_secs(5)).is_err());
-        assert!(matches!(wait(&worker), Err(e) if e.to_string() == "Worker stopped"));
+        assert!(matches!(next_event(&mut worker), Err(e) if e.to_string() == "Worker stopped"));
+        Ok(())
+    })
+}
+
+#[test]
+fn dropping_the_worker_while_a_reply_is_outstanding_stops_it() -> Result<()> {
+    in_repo(|repo| {
+        let mut worker = start(repo)?;
+        let session = ready(&mut worker)?;
+        let (_, reply) = pending_view(&mut worker, session)?;
+        let (dropped, done) = mpsc::channel();
+        thread::spawn(move || {
+            drop(worker);
+            dropped.send(())
+        });
+        done.recv_timeout(Duration::from_secs(5))?;
+        assert!(reply.send(Err(anyhow!("too late"))).is_err());
         Ok(())
     })
 }
@@ -156,49 +202,67 @@ fn refresh_preserves_expanded_files_but_only_restores_hunks_for_the_same_commit(
 }
 
 #[test]
-fn external_new_keeps_the_selected_revision_and_opens_its_historical_contents() -> Result<()> {
+fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_copy_files()
+-> Result<()> {
     in_repo(|repo| {
         let file = repo.join("notes.txt");
         fs::write(&file, "previous\n")?;
-        let mut s = session(repo)?;
+        let mut worker = start(repo)?;
+        let s = ready(&mut worker)?;
         let previous = s.selected().unwrap().clone();
         jj(repo, &["new"])?;
-        fs::write(file, "current\n")?;
-        dispatch(&mut s, Command::Refresh)?;
+        fs::write(&file, "current\n")?;
+        let s = run(&mut worker, s, Command::Refresh)?;
         assert_eq!(s.selected(), Some(&previous));
         assert_eq!(
             s.visible_nodes().find(|n| n.id == previous).unwrap().folded,
             Some(true)
         );
         assert_eq!(s.visible_nodes().next().unwrap().folded, Some(false));
-        dispatch(&mut s, Command::MoveIn)?;
-        let mut opened = None;
-        s.dispatch(Command::Open, |file| {
-            let FileToOpen::Revision {
+        let s = run(&mut worker, s, Command::MoveIn)?;
+        worker.submit(s, Request::Dispatch(Command::Open))?;
+        let WorkerEvent::OpenFile(
+            FileToOpen::Revision {
                 path,
                 commit_id,
                 contents,
                 ..
-            } = file
-            else {
-                bail!("Expected a historical file");
-            };
-            assert_eq!(path, Path::new("notes.txt"));
-            assert_eq!(Some(commit_id), previous.commit_id());
-            opened = Some(contents.to_owned());
-            Ok(())
-        })?;
-        assert_eq!(opened.as_deref(), Some("previous\n"));
+            },
+            reply,
+        ) = next_event(&mut worker)?
+        else {
+            bail!("Expected a historical file");
+        };
+        assert_eq!(path, Path::new("notes.txt"));
+        assert_eq!(Some(&*commit_id), previous.commit_id());
+        assert_eq!(contents, "previous\n");
+        reply.send(Ok(()))?;
 
-        dispatch(&mut s, Command::MoveIn)?;
+        let s = ready(&mut worker)?;
+        let s = run(&mut worker, s, Command::MoveIn)?;
         assert!(s.visible_nodes().any(|n| n.id.kind() == NodeKind::Hunk));
         jj(repo, &["edit", "@-"])?;
-        dispatch(&mut s, Command::Refresh)?;
-        let mut nodes = s.visible_nodes();
-        assert_eq!(nodes.next().unwrap().folded, Some(false));
-        let file = nodes.next().unwrap();
-        assert_eq!(file.id.file_path(), Some("notes.txt"));
-        assert_eq!(file.folded, Some(true));
+        let mut s = run(&mut worker, s, Command::Refresh)?;
+        let file_id = {
+            let mut nodes = s.visible_nodes();
+            assert_eq!(nodes.next().unwrap().folded, Some(false));
+            let selected = nodes.next().unwrap();
+            assert_eq!(selected.id.file_path(), Some("notes.txt"));
+            assert_eq!(selected.folded, Some(true));
+            selected.id
+        };
+        s.select(file_id);
+        worker.submit(s, Request::Dispatch(Command::Open))?;
+        let WorkerEvent::OpenFile(FileToOpen::WorkingCopy(path), reply) = next_event(&mut worker)?
+        else {
+            bail!("Expected a working copy file");
+        };
+        assert_eq!(path, file);
+        reply.send(Ok(()))?;
+        assert!(matches!(
+            ready(&mut worker)?.info(),
+            Some(Info::Message("Opened notes.txt"))
+        ));
         Ok(())
     })
 }
@@ -230,12 +294,12 @@ fn file_view_from_outside_the_workspace_limits_the_diff_to_the_selected_path() -
         )?;
         let mut diff = String::new();
         s.process_jj_command_queue(|effect| {
-            let JjEffect::View(spec) = effect else {
+            let JjEffect::View(spec) = effect.as_ref() else {
                 bail!("Expected a diff view")
             };
             let output = spec.command(&[]).output()?;
             diff = String::from_utf8_lossy(&output.stdout).into_owned();
-            Ok(output)
+            Ok(Some(output))
         })?;
         assert!(diff.contains("selected content"));
         assert!(!diff.contains("unrelated content"));

@@ -17,4 +17,4 @@ pub use model::fixture;
 pub use model::{Changes, CommandOutput, DEFAULT_REVSET, FileToOpen, Info, Session};
 pub use op_heads::OperationMonitor;
 pub use shell_out::{JjCommandSpec, JjEffect};
-pub use worker::{Request, Worker};
+pub use worker::{Reply, Request, Worker, WorkerEvent};

@@ -42,7 +42,7 @@ pub struct JjCommand(JjCommandSpec);
 
 #[derive(Debug)]
 pub enum QueuedJjCommand {
-    Frontend(JjEffect),
+    Frontend(Arc<JjEffect>),
     NonInteractive(JjCommand),
 }
 
@@ -213,14 +213,14 @@ impl JjCommandSpec {
 impl QueuedJjCommand {
     pub fn run(
         &self,
-        run_effect: impl FnOnce(&JjEffect) -> Result<Output>,
-    ) -> Result<String, JjCommandError> {
+        run_effect: impl FnOnce(Arc<JjEffect>) -> Result<Option<Output>>,
+    ) -> Result<Option<String>, JjCommandError> {
         match self {
-            Self::Frontend(effect) => {
-                let output = run_effect(effect).map_err(JjCommandError::new_other)?;
-                effect.spec().output(output)
-            }
-            Self::NonInteractive(command) => command.run(),
+            Self::Frontend(effect) => run_effect(effect.clone())
+                .map_err(JjCommandError::new_other)?
+                .map(|output| effect.spec().output(output))
+                .transpose(),
+            Self::NonInteractive(command) => command.run().map(Some),
         }
     }
 
@@ -242,7 +242,7 @@ impl QueuedJjCommand {
 
 impl From<JjEffect> for QueuedJjCommand {
     fn from(command: JjEffect) -> Self {
-        Self::Frontend(command)
+        Self::Frontend(Arc::new(command))
     }
 }
 
