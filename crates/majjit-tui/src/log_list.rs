@@ -1,6 +1,6 @@
-use crate::log_render::LogRenderer;
+use crate::text;
 use indexmap::IndexMap;
-use majjit_core::{NodeId, VisibleNode};
+use majjit_core::{NodeId, VisibleNode, render};
 use ratatui::{
     layout::{Position, Rect},
     text::Text,
@@ -19,22 +19,16 @@ pub struct LogListState {
 }
 
 impl LogListState {
-    pub fn reindex<'a>(
-        &mut self,
-        nodes: impl IntoIterator<Item = VisibleNode<'a>>,
-    ) -> Result<(), ansi_to_tui::Error> {
+    pub fn reindex<'a>(&mut self, nodes: impl IntoIterator<Item = VisibleNode<'a>>) {
         self.nodes.clear();
         self.node_starts.clear();
         self.line_count = 0;
-        let mut renderer = LogRenderer::default();
-        for node in nodes {
-            let text = renderer.render(&node)?;
+        for (id, lines) in render::log(nodes) {
             self.node_starts.push(self.line_count);
-            self.line_count += text.height();
-            self.nodes.insert(node.id, text);
+            self.line_count += lines.len();
+            self.nodes.insert(id, text::text(lines));
         }
         self.offset = self.offset.min(self.max_offset());
-        Ok(())
     }
 
     pub fn nodes(&self) -> &IndexMap<NodeId, Text<'static>> {

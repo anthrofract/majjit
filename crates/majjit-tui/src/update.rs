@@ -38,10 +38,7 @@ pub fn update(
     if operations.take_change()? {
         return Ok(Some(Request::Dispatch(Command::Refresh)));
     }
-    match poll_terminal_event(tui)? {
-        Some(event) => handle_event(tui, session, event),
-        None => Ok(None),
-    }
+    Ok(poll_terminal_event(tui)?.and_then(|event| handle_event(tui, session, event)))
 }
 
 fn poll_terminal_event(tui: &mut Tui) -> Result<Option<Event>> {
@@ -140,21 +137,21 @@ fn handle_mouse(mouse: event::MouseEvent) -> Option<Event> {
     }
 }
 
-fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Result<Option<Request>> {
+fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Request> {
     let previous_click = tui.last_left_click.take();
     let mut scrolled = false;
     match event {
-        Event::Command(command) => return Ok(Some(Request::Dispatch(command))),
+        Event::Command(command) => return Some(Request::Dispatch(command)),
         Event::CommandKey(code) => {
             if let Some(command) = handle_command_key(tui, session, code) {
-                return Ok(Some(Request::Dispatch(command)));
+                return Some(Request::Dispatch(command));
             }
         }
         Event::Clear => session.clear(),
         Event::Quit => tui.quit = true,
         Event::SubmitPrompt(answer) => {
             tui.input = None;
-            return Ok(Some(Request::SubmitPrompt(answer)));
+            return Some(Request::SubmitPrompt(answer));
         }
         Event::ShowHelp => {
             session.dismiss_info();
@@ -176,7 +173,7 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Result<Op
                 && now.duration_since(last_time) <= DOUBLE_CLICK_INTERVAL
             {
                 // The first click may have scrolled the selection away from this position
-                return Ok(Some(Request::Dispatch(Command::ToggleLogListFold)));
+                return Some(Request::Dispatch(Command::ToggleLogListFold));
             }
             if let Some(node) = tui.log_list_state.node_at_position(position) {
                 session.select(node.clone());
@@ -189,7 +186,7 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Result<Op
                 .node_at_position(Position::new(column, row))
             {
                 session.select(node.clone());
-                return Ok(Some(Request::Dispatch(Command::ToggleLogListFold)));
+                return Some(Request::Dispatch(Command::ToggleLogListFold));
             }
         }
         Event::ScrollDown => {
@@ -213,8 +210,8 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Result<Op
             scrolled = true;
         }
     }
-    tui.sync(session, scrolled)?;
-    Ok(None)
+    tui.sync(session, scrolled);
+    None
 }
 
 fn select(session: &mut Session, node: Option<&NodeId>) {

@@ -11,6 +11,7 @@ rust-version = "1.95.0"
 anyhow = "1.0.105"
 indexmap = "2.14.2"
 majjit-core = { path = "crates/majjit-core" }
+styled-str = "0.5.0"
 tempfile = "3.27.0"
 
 [profile.release]

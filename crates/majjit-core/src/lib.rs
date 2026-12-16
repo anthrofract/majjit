@@ -4,6 +4,7 @@ mod log_tree;
 mod model;
 mod op_heads;
 pub mod prompt;
+pub mod render;
 #[cfg(test)]
 mod repository_tests;
 mod shell_out;

@@ -1,10 +1,10 @@
 mod help;
 mod input;
 mod log_list;
-mod log_render;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod text;
 mod tui;
 mod update;
 mod view;
@@ -56,13 +56,13 @@ fn run() -> Result<()> {
     )?;
     let mut session = terminal.wait(&worker, None)?;
     let operations = OperationMonitor::start(session.repository())?;
-    let mut tui = Tui::new(&mut session, terminal.query_color_palette().as_ref())?;
+    let mut tui = Tui::new(&mut session, terminal.query_color_palette().as_ref());
     while !tui.quit {
         terminal.draw(&mut tui)?;
         if let Some(request) = update(&mut tui, &mut session, &operations)? {
             worker.submit(session, request)?;
             session = terminal.wait(&worker, Some(&mut tui))?;
-            tui.sync(&mut session, false)?;
+            tui.sync(&mut session, false);
         }
     }
     Ok(())

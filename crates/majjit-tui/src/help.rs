@@ -1,10 +1,11 @@
+use crate::text;
 use crossterm::event::KeyCode;
-use majjit_core::command_tree::{CommandTree, CommandTreeNodeChildren, Key};
+use majjit_core::command_tree::{CommandTree, CommandTreeNodeChildren};
+use majjit_core::render;
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span, Text},
 };
-use std::borrow::Cow;
 
 const NAVIGATION_HELP: [(&str, &str); 9] = [
     ("Tab        ", "Toggle folding"),
@@ -39,47 +40,18 @@ pub fn submenu(children: &CommandTreeNodeChildren) -> Text<'static> {
     render_help_text(command_groups(children))
 }
 
-fn key_code(key: Key) -> KeyCode {
-    match key {
-        Key::Char(c) => KeyCode::Char(c),
-        Key::Enter => KeyCode::Enter,
-    }
-}
-
-fn lowercase(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.chars().flat_map(char::to_lowercase)
-}
-
 fn command_groups(
     children: &CommandTreeNodeChildren,
 ) -> impl Iterator<Item = HelpColumnGroup> + '_ {
-    children.help_groups().map(|(group, entries)| {
-        let mut labelled: Vec<(String, &'static str)> = entries
-            .iter()
-            .map(|entry| (key_code(entry.key).to_string(), entry.text))
-            .collect();
-        labelled.sort_by(|(a, _), (b, _)| lowercase(a).cmp(lowercase(b)));
-        let lines = labelled
-            .into_iter()
-            .map(|(key, help)| entry_line(key, help))
-            .collect();
-        (group, lines)
-    })
+    render::help_groups(children)
+        .map(|(group, entries)| (group, entries.into_iter().map(text::line).collect()))
 }
 
-fn static_lines(entries: &[(&'static str, &'static str)]) -> Vec<Line<'static>> {
+fn static_lines(entries: &[(&str, &str)]) -> Vec<Line<'static>> {
     entries
         .iter()
-        .map(|&(key, help)| entry_line(key, help))
+        .map(|&(key, help)| text::line(render::help_entry(key, help)))
         .collect()
-}
-
-fn entry_line(key: impl Into<Cow<'static, str>>, help: &'static str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(key, Style::default().fg(Color::Green)),
-        Span::raw(" "),
-        Span::raw(help),
-    ])
 }
 
 fn render_help_text(groups: impl IntoIterator<Item = HelpColumnGroup>) -> Text<'static> {

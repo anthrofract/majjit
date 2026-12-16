@@ -1,9 +1,5 @@
-use crate::{
-    input::TextInput,
-    log_list::LogListState,
-    view::{SelectionColors, info_text},
-};
-use majjit_core::{Info, NodeId, Session};
+use crate::{input::TextInput, log_list::LogListState, text, view::SelectionColors};
+use majjit_core::{Info, NodeId, Session, render};
 use ratatui::{layout::Position, text::Text};
 use std::time::Instant;
 use terminal_colorsaurus::ColorPalette;
@@ -26,10 +22,7 @@ pub struct Tui {
 }
 
 impl Tui {
-    pub fn new(
-        session: &mut Session,
-        palette: Option<&ColorPalette>,
-    ) -> Result<Self, ansi_to_tui::Error> {
+    pub fn new(session: &mut Session, palette: Option<&ColorPalette>) -> Self {
         let mut tui = Self {
             display_repository: format_repository_for_display(session.repository()),
             selection_colors: SelectionColors::new(palette),
@@ -45,19 +38,15 @@ impl Tui {
             last_left_click: None,
             quit: false,
         };
-        tui.sync(session, false)?;
-        Ok(tui)
+        tui.sync(session, false);
+        tui
     }
 
     pub fn info_list(&self) -> Option<&Text<'static>> {
         self.menu.as_ref().or(self.info.as_ref())
     }
 
-    pub fn sync(
-        &mut self,
-        session: &mut Session,
-        scrolled: bool,
-    ) -> Result<(), ansi_to_tui::Error> {
+    pub fn sync(&mut self, session: &mut Session, scrolled: bool) {
         session.revset().clone_into(&mut self.revset);
         self.ignore_immutable = session.ignore_immutable();
         self.selected = session.selected().cloned();
@@ -65,7 +54,7 @@ impl Tui {
 
         let changes = session.take_changes();
         if changes.log_changed {
-            self.log_list_state.reindex(session.visible_nodes())?;
+            self.log_list_state.reindex(session.visible_nodes());
         }
         if changes.info_changed {
             let info = session.info();
@@ -76,7 +65,7 @@ impl Tui {
                     ..
                 })
             );
-            self.info = info.map(info_text).transpose()?;
+            self.info = info.map(|info| text::text(render::info(info)));
         }
         if changes.selection_changed && !scrolled {
             self.log_list_state.reveal_selection(self.selected.as_ref());
@@ -89,7 +78,6 @@ impl Tui {
         } else {
             self.input = None;
         }
-        Ok(())
     }
 }
 

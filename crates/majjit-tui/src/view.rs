@@ -3,14 +3,12 @@ use crate::{
     tui::Tui,
 };
 
-use ansi_to_tui::IntoText;
-use majjit_core::{CommandOutput, Info};
 use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Widget},
 };
 use terminal_colorsaurus::{Color as PaletteColor, ColorPalette};
@@ -44,44 +42,6 @@ pub fn view(tui: &mut Tui, frame: &mut Frame) {
             frame.render_widget(info_list, inner);
         }
     }
-}
-
-pub fn info_text(info: Info<'_>) -> Result<Text<'static>, ansi_to_tui::Error> {
-    Ok(match info {
-        Info::Message(message) => Text::raw(message.to_owned()),
-        Info::Error(error) => error.into_text()?,
-        Info::Commands { finished, running } => {
-            let mut lines = Vec::new();
-            for (index, entry) in finished.iter().enumerate() {
-                if index > 0 {
-                    lines.push(Line::raw(""));
-                }
-                let output = match entry {
-                    CommandOutput::Command { args, output } => {
-                        lines.extend(command_header(args));
-                        output
-                    }
-                    CommandOutput::StaleWorkspace(output) => output,
-                };
-                lines.extend(output.into_text()?.lines);
-            }
-            if let Some(args) = running {
-                lines.extend(command_header(args));
-            }
-            Text::from(lines)
-        }
-    })
-}
-
-fn command_header(args: &[String]) -> [Line<'static>; 2] {
-    [
-        Line::from(vec![
-            Span::styled("❯", Style::default().fg(Color::Yellow)),
-            Span::raw(" jj "),
-            Span::raw(args.join(" ")),
-        ]),
-        Line::raw(""),
-    ]
 }
 
 fn render_layout(tui: &Tui, area: Rect) -> std::rc::Rc<[Rect]> {
