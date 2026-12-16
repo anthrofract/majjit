@@ -1,41 +1,98 @@
-use crate::model::{Model, State, TextInputSession};
+use crate::{
+    input::{Selection, TextInput},
+    tui::Tui,
+};
 
+use ansi_to_tui::IntoText;
+use majjit_core::{
+    CommandOutput, Info,
+    prompt::{Candidate, Prompt, PromptKind},
+};
 use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, List, Paragraph, Widget},
+    text::{Line, Span, Text},
+    widgets::{Block, Borders, Paragraph, Widget},
 };
 use terminal_colorsaurus::{Color as PaletteColor, ColorPalette};
 
 const FUZZY_HIGHLIGHT_COLOR: Color = Color::LightYellow;
 
-pub fn view(model: &mut Model, frame: &mut Frame) {
-    let layout = render_layout(model, frame.area());
-    frame.render_widget(render_header(model), layout[0]);
-    model.log_list_state.set_area(layout[1]);
-    render_log_list(model, frame.buffer_mut(), layout[1]);
-    if model.state == State::EnteringText {
-        render_text_input(model, frame, layout[2]);
-    } else if let Some(info_list) = render_info_list(model) {
-        frame.render_widget(info_list, layout[2]);
+pub fn view(tui: &mut Tui, frame: &mut Frame) {
+    let layout = render_layout(tui, frame.area());
+    frame.render_widget(render_header(tui), layout[0]);
+    tui.log_list_state
+        .set_area(layout[1], tui.session.selected());
+    render_log_list(tui, frame.buffer_mut(), layout[1]);
+    if let Some((prompt, input)) = tui.session.prompt().zip(tui.input.as_mut()) {
+        render_text_input(
+            tui.selection_colors.selected,
+            prompt,
+            input,
+            frame,
+            layout[2],
+        );
+    } else if let Some(info_list) = tui.info_list() {
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Color::Blue));
+        let inner = block.inner(layout[2]);
+        frame.render_widget(block, layout[2]);
+        frame.render_widget(info_list, inner);
     }
 }
 
-fn render_layout(model: &Model, area: Rect) -> std::rc::Rc<[Rect]> {
-    let bottom_height = if model.state == State::EnteringText {
-        let fuzzy_lines = model
-            .text_input
-            .as_ref()
-            .and_then(|s| s.fuzzy.as_ref())
-            .map(|f| f.filtered.len() as u16)
+pub fn info_text(info: Info<'_>) -> Result<Text<'static>, ansi_to_tui::Error> {
+    Ok(match info {
+        Info::Message(message) => Text::raw(message.to_owned()),
+        Info::Error(error) => error.into_text()?,
+        Info::Commands { finished, running } => {
+            let mut lines = Vec::new();
+            for (index, entry) in finished.iter().enumerate() {
+                if index > 0 {
+                    lines.push(Line::raw(""));
+                }
+                let output = match entry {
+                    CommandOutput::Command { args, output } => {
+                        lines.extend(command_header(args));
+                        output
+                    }
+                    CommandOutput::StaleWorkspace(output) => output,
+                };
+                lines.extend(output.into_text()?.lines);
+            }
+            if let Some(args) = running {
+                lines.extend(command_header(args));
+                lines.push(Line::raw("Running..."));
+            }
+            Text::from(lines)
+        }
+    })
+}
+
+fn command_header(args: &[String]) -> [Line<'static>; 2] {
+    [
+        Line::from(vec![
+            Span::styled("❯", Style::default().fg(Color::Yellow)),
+            Span::raw(" jj "),
+            Span::raw(args.join(" ")),
+        ]),
+        Line::raw(""),
+    ]
+}
+
+fn render_layout(tui: &Tui, area: Rect) -> std::rc::Rc<[Rect]> {
+    let bottom_height = if let Some(input) = &tui.input {
+        let fuzzy_lines = input
+            .selection()
+            .map(|selection| selection.filtered().len() as u16)
             .unwrap_or(0);
         let divider = if fuzzy_lines > 0 { 1 } else { 0 };
         let base_height = 3 + fuzzy_lines + divider;
         base_height.min(area.height / 2)
-    } else if let Some(info_list) = &model.info_list {
+    } else if let Some(info_list) = tui.info_list() {
         info_list.lines.len() as u16 + 2
     } else {
         0
@@ -51,15 +108,15 @@ fn render_layout(model: &Model, area: Rect) -> std::rc::Rc<[Rect]> {
         .split(area)
 }
 
-fn render_header(model: &Model) -> Paragraph<'_> {
+fn render_header(tui: &Tui) -> Paragraph<'_> {
     let mut header_spans = vec![
         Span::styled("repository: ", Style::default().fg(Color::Blue)),
-        Span::styled(&model.display_repository, Style::default().fg(Color::Green)),
+        Span::styled(&tui.display_repository, Style::default().fg(Color::Green)),
         Span::raw("  "),
         Span::styled("revset: ", Style::default().fg(Color::Blue)),
-        Span::styled(&model.revset, Style::default().fg(Color::Green)),
+        Span::styled(tui.session.revset(), Style::default().fg(Color::Green)),
     ];
-    if model.global_args.ignore_immutable {
+    if tui.session.ignore_immutable() {
         header_spans.push(Span::styled(
             "  --ignore-immutable",
             Style::default().fg(Color::LightRed),
@@ -69,61 +126,58 @@ fn render_header(model: &Model) -> Paragraph<'_> {
 }
 
 /// Renders only the rows visible in `area`, starting partway into the first node if needed
-fn render_log_list(model: &Model, buf: &mut Buffer, area: Rect) {
-    let (first_node, skipped_lines) = model.log_list_state.first_visible();
-    let selected = model.log_list_state.selected();
-    let (saved_from, saved_to) = model.get_saved_selection_flat_log_idxs();
-    let selected_style = Style::new().bold().bg(model.selection_colors.selected);
-    let saved_style = Style::new().bg(model.selection_colors.saved);
+fn render_log_list(tui: &Tui, buf: &mut Buffer, area: Rect) {
+    let session = &tui.session;
+    let (first_node, skipped_lines) = tui.log_list_state.first_visible();
+    let selected = session.selected();
+    let selected_style = Style::new().bold().bg(tui.selection_colors.selected);
+    let saved_style = Style::new().bg(tui.selection_colors.saved);
 
-    let rows = model
-        .log_list
+    let lines = tui
+        .log_list_state
+        .nodes()
         .iter()
-        .enumerate()
         .skip(first_node)
-        .flat_map(|(idx, text)| text.lines.iter().map(move |line| (idx, text.style, line)))
-        .skip(skipped_lines)
-        .zip(area.rows());
-    for ((idx, text_style, line), row) in rows {
+        .flat_map(|(id, text)| {
+            let highlight = if selected == Some(id) {
+                Some(selected_style)
+            } else if session.is_saved(id) {
+                Some(saved_style)
+            } else {
+                None
+            };
+            text.lines
+                .iter()
+                .map(move |line| (text.style, highlight, line))
+        })
+        .skip(skipped_lines);
+    for (row, (text_style, highlight, line)) in area.rows().zip(lines) {
         buf.set_style(row, text_style);
         line.render(row, buf);
-        if idx == selected {
-            buf.set_style(row, selected_style);
-        } else if saved_from == Some(idx) || saved_to == Some(idx) {
-            buf.set_style(row, saved_style);
+        if let Some(highlight) = highlight {
+            buf.set_style(row, highlight);
         }
     }
 }
 
-fn render_info_list(model: &Model) -> Option<List<'static>> {
-    let info_list = model.info_list.as_ref()?;
-    Some(
-        List::new(info_list.clone()).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(Color::Blue)),
-        ),
-    )
-}
-
-fn render_text_input(model: &mut Model, frame: &mut Frame, area: Rect) {
-    let selection_color = model.selection_colors.selected;
-    let Some(text_input) = model.text_input.as_mut() else {
-        model.fuzzy_viewport_height = 0;
-        return;
-    };
-
+fn render_text_input(
+    selection_color: Color,
+    prompt: &Prompt,
+    input: &mut TextInput,
+    frame: &mut Frame,
+    area: Rect,
+) {
     let input_block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(Color::Blue));
     let input_inner = input_block.inner(area);
     frame.render_widget(input_block, area);
 
-    let (candidates_area, input_line_area) = if let Some(fuzzy) = &text_input.fuzzy
-        && !fuzzy.filtered.is_empty()
+    let (candidates_area, input_line_area) = if let Some(selection) = input.selection()
+        && !selection.filtered().is_empty()
         && input_inner.height > 3
     {
-        let candidates_height = (fuzzy.filtered.len() as u16).min(input_inner.height - 3);
+        let candidates_height = (selection.filtered().len() as u16).min(input_inner.height - 3);
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -142,41 +196,51 @@ fn render_text_input(model: &mut Model, frame: &mut Frame, area: Rect) {
         (None, input_inner)
     };
 
-    model.fuzzy_viewport_height = candidates_area
-        .map(|area| area.height as usize)
-        .unwrap_or(0);
+    input.set_viewport_height(
+        candidates_area
+            .map(|area| area.height as usize)
+            .unwrap_or(0),
+    );
 
-    if let Some(candidates_area) = candidates_area {
-        render_fuzzy_candidates(selection_color, text_input, frame, candidates_area);
+    if let Some(candidates_area) = candidates_area
+        && let Some(selection) = input.selection()
+        && let PromptKind::Select { candidates } = &prompt.kind
+    {
+        render_fuzzy_candidates(
+            selection_color,
+            candidates,
+            selection,
+            frame,
+            candidates_area,
+        );
     }
 
-    render_prompt_and_textarea(text_input, frame, input_line_area);
+    render_prompt_and_textarea(prompt, input, frame, input_line_area);
 }
 
 fn render_fuzzy_candidates(
     selection_color: Color,
-    text_input: &TextInputSession,
+    candidates: &[Candidate],
+    selection: &Selection,
     frame: &mut Frame,
     area: Rect,
 ) {
-    let Some(fuzzy) = &text_input.fuzzy else {
-        return;
-    };
-
+    let filtered = selection.filtered();
+    let selected = selection.selected();
     let visible_count = area.height as usize;
-    let total = fuzzy.filtered.len();
+    let total = filtered.len();
     let default_start = total.saturating_sub(visible_count);
-    let start = if fuzzy.selected < default_start {
-        fuzzy.selected
+    let start = if selected < default_start {
+        selected
     } else {
         default_start
     };
     let end = (start + visible_count).min(total);
 
     for (row_idx, filter_idx) in (start..end).enumerate() {
-        let candidate = &fuzzy.filtered[filter_idx];
-        let text = &fuzzy.candidates[candidate.candidate_index].display;
-        let is_selected = filter_idx == fuzzy.selected;
+        let candidate = &filtered[filter_idx];
+        let text = &candidates[candidate.candidate_index].display;
+        let is_selected = filter_idx == selected;
 
         let line = build_highlighted_line(
             selection_color,
@@ -258,8 +322,8 @@ fn build_highlighted_line<'a>(
     Line::from(spans)
 }
 
-fn render_prompt_and_textarea(text_input: &mut TextInputSession, frame: &mut Frame, area: Rect) {
-    let prompt = format!("{}: ", text_input.prompt);
+fn render_prompt_and_textarea(prompt: &Prompt, input: &TextInput, frame: &mut Frame, area: Rect) {
+    let prompt = format!("{}: ", prompt.title);
     let prompt_width = (prompt.len() as u16).min(area.width);
     if prompt_width > 0 {
         frame.render_widget(
@@ -278,9 +342,8 @@ fn render_prompt_and_textarea(text_input: &mut TextInputSession, frame: &mut Fra
     }
 
     if area.width > prompt_width {
-        text_input.textarea.set_block(Block::default());
         frame.render_widget(
-            &text_input.textarea,
+            input.textarea(),
             Rect {
                 x: area.x + prompt_width,
                 y: area.y,

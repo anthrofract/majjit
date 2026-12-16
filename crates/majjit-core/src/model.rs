@@ -1,162 +1,330 @@
 use crate::{
-    command_tree::{CommandTree, display_unbound_error_lines},
-    log_list::LogListState,
-    log_tree::{JjLog, LogTreeNode, TreePosition, get_parent_tree_position},
-    shell_out::{
-        InteractiveJjCommand, JjCommand, JjCommandError, QueuedJjCommand, open_file_in_editor,
-    },
-    terminal::Terminal,
-    update::{
-        AbandonMode, AbsorbMode, DuplicateDestination, DuplicateDestinationType, GitFetchMode,
-        GitPushMode, InterdiffMode, Message, MetaeditAction, NewMode, NextPrevDirection,
+    command::{
+        AbandonMode, AbsorbMode, Command, DuplicateDestination, DuplicateDestinationType,
+        GitFetchMode, GitPushMode, InterdiffMode, MetaeditAction, NewMode, NextPrevDirection,
         NextPrevMode, ParallelizeSource, RebaseDestination, RebaseDestinationType,
         RebaseSourceType, RestoreMode, RevertDestination, RevertDestinationType, RevertRevision,
         SetRevsetMode, SignAction, SimplifyParentsMode, SplitDestination, SplitDestinationType,
         SquashMode, ViewMode,
     },
-    view::SelectionColors,
+    command_tree::CommandTree,
+    log_tree::{Commit, JjLog, NodeId, NodeKind, VisibleNode},
+    prompt::{Answer, Candidate, Prompt, PromptKind},
+    shell_out::{GlobalArgs, JjCommand, JjCommandError, JjEffect, QueuedJjCommand},
 };
-use ansi_to_tui::IntoText;
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::{
-    layout::Position,
-    style::Style,
-    text::{Line, Text},
-};
-use ratatui_textarea::{CursorMove, TextArea};
-use std::time::Instant;
-use terminal_colorsaurus::ColorPalette;
+use std::{path::Path, process::Output};
+
+#[cfg(test)]
+mod tests;
 
 pub const DEFAULT_REVSET: &str =
     "present(@) | ancestors(immutable_heads().., 32) | remote_bookmarks() | root()";
 
-#[derive(Default, Debug, PartialEq, Eq)]
-pub enum State {
-    #[default]
-    Running,
-    EnteringText,
-    Quit,
+#[derive(Default)]
+pub struct Changes {
+    pub log_changed: bool,
+    pub selection_changed: bool,
+    pub cleared: bool,
+    pub info_changed: bool,
 }
 
-pub struct TextInputSession {
-    pub prompt: String,
-    pub textarea: TextArea<'static>,
+/// Feedback for the info area
+pub enum Info<'a> {
+    Message(&'a str),
+    Error(&'a str),
+    Commands {
+        finished: &'a [CommandOutput],
+        running: Option<&'a [String]>,
+    },
+}
+
+/// Output recorded while working through the jj command queue, including ANSI styling
+pub enum CommandOutput {
+    Command {
+        args: Vec<String>,
+        output: String,
+    },
+    /// A stale workspace reported outside a queued command, recovered by `update-stale`
+    StaleWorkspace(String),
+}
+
+enum InfoState {
+    Message(String),
+    Error(String),
+    /// Output so far plus the next queued command
+    Progress,
+    Finished(Vec<CommandOutput>),
+}
+
+struct PendingPrompt {
+    prompt: Prompt,
     on_submit: OnSubmit,
-    pub fuzzy: Option<FuzzyFinderState>,
 }
 
-/// Acts on a text input's submitted value.
-type OnSubmit = Box<dyn FnOnce(&mut Model, String) -> Result<()>>;
+type OnSubmit = Box<dyn FnOnce(&mut Session, String) -> Result<()>>;
 
-#[derive(Debug)]
-pub struct FuzzyFinderState {
-    pub candidates: Vec<FuzzyCandidate>,
-    pub filtered: Vec<FilteredCandidate>,
-    pub selected: usize,
+pub enum FileToOpen<'a> {
+    WorkingCopy(&'a Path),
+    Revision {
+        path: &'a Path,
+        change_id: &'a str,
+        commit_id: &'a str,
+        contents: &'a str,
+    },
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct FuzzyCandidate {
-    pub display: String,
-    target: Option<String>,
-}
-
-impl FuzzyCandidate {
-    fn from_display(display: String) -> Self {
-        Self {
-            display,
-            target: None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct FilteredCandidate {
-    pub candidate_index: usize,
-    score: i64,
-    pub match_positions: Vec<usize>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GlobalArgs {
-    pub repository: String,
-    pub ignore_immutable: bool,
-}
-
-pub struct Model {
-    pub global_args: GlobalArgs,
-    pub display_repository: String,
-    pub revset: String,
-    pub selection_colors: SelectionColors,
-    pub state: State,
-    command_tree: CommandTree,
-    command_keys: Vec<KeyCode>,
+pub struct Session {
+    global_args: GlobalArgs,
+    revset: String,
+    changes: Changes,
+    pub command_tree: CommandTree,
     queued_jj_commands: Vec<QueuedJjCommand>,
-    accumulated_command_output: Vec<Line<'static>>,
-    saved_change_id: Option<String>,
-    saved_file_path: Option<String>,
-    saved_tree_position: Option<TreePosition>,
+    command_output: Vec<CommandOutput>,
+    saved: Option<NodeId>,
     jj_log: JjLog,
     operation_id: Option<String>,
-    pub log_list: Vec<Text<'static>>,
-    pub log_list_state: LogListState,
-    log_list_tree_positions: Vec<TreePosition>,
-    pub last_left_click: Option<(Position, Instant)>,
-    pub fuzzy_viewport_height: usize,
-    pub info_list: Option<Text<'static>>,
-    pub text_input: Option<TextInputSession>,
+    selected: Option<NodeId>,
+    info: Option<InfoState>,
+    pending_prompt: Option<PendingPrompt>,
 }
 
-impl Model {
-    pub fn new(
-        repository: String,
-        revset: String,
-        color_palette: Option<ColorPalette>,
-    ) -> Result<Self> {
-        let mut model = Self {
-            state: State::default(),
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn fixture() -> Result<Session> {
+    let log = crate::log_tree::fixtures::expanded_log()?;
+    let mut session = Session::with_log("demo".into(), "@ | root()".into(), log)?;
+    session.reset_selection(None);
+    Ok(session)
+}
+
+impl Session {
+    pub fn new(repository: &str, revset: String) -> Result<Self> {
+        let repository = JjCommand::jj_ensure_valid_repo(repository)?;
+        let mut session = Self::with_log(repository, revset, JjLog::default())?;
+        session.sync().or_else(|err| session.handle_error(err))?;
+        Ok(session)
+    }
+
+    fn with_log(repository: String, revset: String, jj_log: JjLog) -> Result<Self> {
+        Ok(Self {
+            changes: Changes::default(),
             command_tree: CommandTree::new(),
-            command_keys: Vec::new(),
             queued_jj_commands: Vec::new(),
-            accumulated_command_output: Vec::new(),
-            saved_tree_position: None,
-            saved_change_id: None,
-            saved_file_path: None,
-            jj_log: JjLog::new()?,
+            command_output: Vec::new(),
+            saved: None,
+            jj_log,
             operation_id: None,
-            log_list: Vec::new(),
-            log_list_state: LogListState::default(),
-            log_list_tree_positions: Vec::new(),
-            last_left_click: None,
-            fuzzy_viewport_height: 0,
-            info_list: None,
-            text_input: None,
-            display_repository: format_repository_for_display(&repository),
-            selection_colors: SelectionColors::new(color_palette.as_ref()),
-            global_args: GlobalArgs {
-                repository,
-                ignore_immutable: false,
-            },
+            selected: None,
+            info: None,
+            pending_prompt: None,
+            global_args: GlobalArgs::new(repository)?,
             revset,
-        };
-
-        model.sync().or_else(|err| model.handle_error(err))?;
-        Ok(model)
+        })
     }
 
-    pub fn quit(&mut self) {
-        self.state = State::Quit;
+    pub fn repository(&self) -> &str {
+        &self.global_args.repository
     }
 
-    fn reset_log_list_selection(&mut self, selected_change_id: Option<&str>) -> Result<()> {
-        self.sync_log_list()?;
-        let list_idx = selected_change_id
-            .and_then(|id| self.jj_log.get_commit(id))
+    pub fn revset(&self) -> &str {
+        &self.revset
+    }
+
+    pub fn ignore_immutable(&self) -> bool {
+        self.global_args.ignore_immutable
+    }
+
+    pub fn visible_nodes(&self) -> impl Iterator<Item = VisibleNode<'_>> {
+        self.jj_log.visible_nodes()
+    }
+
+    pub fn info(&self) -> Option<Info<'_>> {
+        Some(match self.info.as_ref()? {
+            InfoState::Message(message) => Info::Message(message),
+            InfoState::Error(error) => Info::Error(error),
+            InfoState::Progress => Info::Commands {
+                finished: &self.command_output,
+                running: self.queued_jj_commands.first().map(QueuedJjCommand::args),
+            },
+            InfoState::Finished(output) => Info::Commands {
+                finished: output,
+                running: None,
+            },
+        })
+    }
+
+    pub fn dismiss_info(&mut self) {
+        self.set_info(None);
+    }
+
+    fn set_info(&mut self, info: Option<InfoState>) {
+        self.info = info;
+        self.changes.info_changed = true;
+    }
+
+    fn show_message(&mut self, message: impl Into<String>) {
+        self.set_info(Some(InfoState::Message(message.into())));
+    }
+
+    pub fn selected(&self) -> Option<&NodeId> {
+        self.selected.as_ref()
+    }
+
+    pub fn select(&mut self, id: NodeId) {
+        if self.jj_log.is_visible(&id) {
+            self.selected = Some(id);
+            self.changes.selection_changed = true;
+        }
+    }
+
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
+    pub fn dispatch(
+        &mut self,
+        command: Command,
+        open: impl FnOnce(FileToOpen<'_>) -> Result<()>,
+    ) -> Result<()> {
+        match command {
+            Command::Refresh => self.refresh(),
+            Command::ResetLogView => self.reset_log_view(),
+            Command::SetRevset { mode } => {
+                self.set_revset(mode);
+                Ok(())
+            }
+            Command::ToggleIgnoreImmutable => {
+                self.toggle_ignore_immutable();
+                Ok(())
+            }
+            Command::SelectByBookmark => {
+                self.select_by_bookmark();
+                Ok(())
+            }
+            Command::SelectByDescription => {
+                self.select_by_description();
+                Ok(())
+            }
+            Command::SelectByTag => {
+                self.select_by_tag();
+                Ok(())
+            }
+            Command::SelectCurrentWorkingCopy => {
+                self.select_current_working_copy();
+                Ok(())
+            }
+            Command::SelectInRevset => {
+                self.select_in_revset();
+                Ok(())
+            }
+            Command::MoveIn => self.move_in(),
+            Command::SelectParentNode => self.select_parent_node(),
+            Command::MoveOut => self.move_out(),
+            Command::ToggleLogListFold => self.toggle_current_fold(),
+            Command::Abandon { mode } => self.jj_abandon(mode),
+            Command::Absorb { mode } => self.jj_absorb(mode),
+            Command::BookmarkCreate => self.jj_bookmark_create(),
+            Command::BookmarkDelete => self.jj_bookmark_delete(),
+            Command::BookmarkForget { include_remotes } => self.jj_bookmark_forget(include_remotes),
+            Command::BookmarkAdvance { skip_empty } => self.jj_bookmark_advance(skip_empty),
+            Command::BookmarkListAll => self.jj_bookmark_list_all(),
+            Command::BookmarkListLocal => self.jj_bookmark_list_local(),
+            Command::BookmarkListTracked => self.jj_bookmark_list_tracked(),
+            Command::BookmarkListUntracked => self.jj_bookmark_list_untracked(),
+            Command::BookmarkListConflicted => self.jj_bookmark_list_conflicted(),
+            Command::BookmarkMove => self.jj_bookmark_move(),
+            Command::BookmarkRename => self.jj_bookmark_rename(),
+            Command::BookmarkSet => self.jj_bookmark_set(),
+            Command::BookmarkTrack => self.jj_bookmark_track(),
+            Command::BookmarkUntrack => self.jj_bookmark_untrack(),
+            Command::Commit => self.jj_commit(),
+            Command::Custom => self.jj_custom(),
+            Command::Describe => self.jj_describe(),
+            Command::DescribeInline => self.start_describe_input(),
+            Command::ClearDescription => self.clear_description(),
+            Command::Duplicate {
+                destination_type,
+                destination,
+            } => self.jj_duplicate(destination_type, destination),
+            Command::Edit => self.jj_edit(),
+            Command::EditTarget => self.jj_edit_target(),
+            Command::Evolog { patch } => self.jj_evolog(patch),
+            Command::FileTrack => self.jj_file_track(),
+            Command::FileUntrack => self.jj_file_untrack(),
+            Command::GitFetch { mode } => self.jj_git_fetch(mode),
+            Command::GitPush { mode } => self.jj_git_push(mode),
+            Command::Interdiff { mode } => self.jj_interdiff(mode),
+            Command::Metaedit { action } => self.jj_metaedit(action),
+            Command::New { mode } => self.jj_new(mode),
+            Command::NewAfterTrunkSync => self.jj_new_after_trunk_sync(),
+            Command::NewAtTarget => self.jj_new_at_target(),
+            Command::NewRevsets => self.jj_new_revsets(),
+            Command::NextPrev {
+                direction,
+                mode,
+                offset,
+            } => self.jj_next_prev(direction, mode, offset),
+            Command::Open => self.open_file(open),
+            Command::Parallelize { source } => self.jj_parallelize(source),
+            Command::Rebase {
+                source_type,
+                destination_type,
+                destination,
+            } => self.jj_rebase(source_type, destination_type, destination),
+            Command::RebaseSelectedBranchOntoTrunk => self.jj_rebase_selected_branch_onto_trunk(),
+            Command::RebaseSelectedBranchOntoTrunkSync => {
+                self.jj_rebase_selected_branch_onto_trunk_sync()
+            }
+            Command::RebaseCustom => self.jj_rebase_custom(),
+            Command::RebaseTargetFuzzy {
+                source_type,
+                destination_type,
+            } => self.jj_rebase_target_fuzzy(source_type, destination_type),
+            Command::Redo => self.jj_redo(),
+            Command::Resolve => self.jj_resolve(),
+            Command::Restore { mode } => self.jj_restore(mode),
+            Command::Revert {
+                revision,
+                destination_type,
+                destination,
+            } => self.jj_revert(revision, destination_type, destination),
+            Command::SaveSelection => self.save_selection(),
+            Command::Sign { action, range } => self.jj_sign(action, range),
+            Command::SimplifyParents { mode } => self.jj_simplify_parents(mode),
+            Command::Squash { mode } => self.jj_squash(mode),
+            Command::Split {
+                destination_type,
+                destination,
+                parallel,
+            } => self.jj_split(destination_type, destination, parallel),
+            Command::SplitCustom => self.jj_split_custom(),
+            Command::Status => self.jj_status(),
+            Command::Undo => self.jj_undo(),
+            Command::View { mode } => self.jj_view(mode),
+            Command::WorkspaceAddPathOnly => self.jj_workspace_add_path_only(),
+            Command::WorkspaceAddNamed => self.jj_workspace_add_named(),
+            Command::WorkspaceForgetAtSelection => self.jj_workspace_forget_at_selection(),
+            Command::WorkspaceForgetCurrent => self.jj_workspace_forget_current(),
+            Command::WorkspaceForgetFuzzy => self.jj_workspace_forget_fuzzy(),
+            Command::WorkspaceList => self.jj_workspace_list(),
+            Command::WorkspaceRename => self.jj_workspace_rename(),
+            Command::WorkspaceUpdateStale => self.jj_workspace_update_stale(),
+        }
+        .or_else(|err| self.handle_error(err))
+    }
+
+    fn reset_selection(&mut self, preferred_change: Option<&str>) {
+        let preferred = preferred_change.and_then(|change| {
+            self.selected()
+                .and_then(|id| self.jj_log.get_tree_commit(id))
+                .or_else(|| self.jj_log.get_commit(change))
+        });
+        self.selected = preferred
             .or_else(|| self.jj_log.get_current_commit())
-            .map_or(0, |commit| commit.flat_log_idx());
-        self.log_list_state.select(list_idx);
-        Ok(())
+            .map(Commit::id)
+            .or_else(|| self.visible_nodes().next().map(|node| node.id));
+        self.changes.log_changed = true;
+        self.changes.selection_changed = true;
     }
 
     fn sync(&mut self) -> Result<()> {
@@ -166,7 +334,7 @@ impl Model {
 
     fn load_log(&mut self, operation_id: String, selected_change_id: Option<&str>) -> Result<()> {
         self.jj_log.load_log_tree(&self.global_args, &self.revset)?;
-        self.reset_log_list_selection(selected_change_id)?;
+        self.reset_selection(selected_change_id);
         // Capture the operation before loading the log so a concurrent external
         // operation cannot be mistaken for one already displayed.
         self.operation_id = Some(operation_id);
@@ -181,13 +349,7 @@ impl Model {
             .to_string())
     }
 
-    fn sync_log_list(&mut self) -> Result<()> {
-        (self.log_list, self.log_list_tree_positions) = self.jj_log.flatten_log()?;
-        self.log_list_state.reindex(&self.log_list);
-        Ok(())
-    }
-
-    pub fn refresh(&mut self) -> Result<()> {
+    fn refresh(&mut self) -> Result<()> {
         let operation_id = self.current_operation_id()?;
         if self.operation_id.as_deref() == Some(operation_id.as_str()) {
             return Ok(());
@@ -201,33 +363,24 @@ impl Model {
         !self.queued_jj_commands.is_empty()
     }
 
-    pub fn toggle_ignore_immutable(&mut self) {
+    fn toggle_ignore_immutable(&mut self) {
         self.global_args.ignore_immutable = !self.global_args.ignore_immutable;
     }
 
-    fn get_selected_tree_position(&self) -> TreePosition {
-        self.log_list_tree_positions[self.log_list_state.selected()].clone()
+    fn selected_commit(&self) -> Option<&Commit> {
+        self.jj_log.get_tree_commit(self.selected()?)
     }
 
-    fn get_selected_change_id(&self) -> Option<&str> {
-        let tree_pos = self.get_selected_tree_position();
-        self.get_change_id(tree_pos)
+    pub fn get_selected_change_id(&self) -> Option<&str> {
+        Some(&self.selected_commit()?.change_id)
     }
 
     fn get_saved_change_id(&self) -> Option<&str> {
-        self.saved_change_id.as_deref()
-    }
-
-    fn get_change_id(&self, tree_pos: TreePosition) -> Option<&str> {
-        match self.jj_log.get_tree_commit(&tree_pos) {
-            None => None,
-            Some(commit) => Some(&commit.change_id),
-        }
+        Some(&self.jj_log.get_tree_commit(self.saved.as_ref()?)?.change_id)
     }
 
     fn get_selected_workspaces(&self) -> Vec<String> {
-        let tree_pos = self.get_selected_tree_position();
-        let Some(commit) = self.jj_log.get_tree_commit(&tree_pos) else {
+        let Some(commit) = self.selected_commit() else {
             return Vec::new();
         };
         commit
@@ -238,42 +391,25 @@ impl Model {
     }
 
     fn get_selected_file_path(&self) -> Option<&str> {
-        let tree_pos = self.get_selected_tree_position();
-        self.get_file_path(tree_pos)
+        self.selected()?.file_path()
     }
 
     fn get_saved_file_path(&self) -> Option<&str> {
-        self.saved_file_path.as_deref()
+        self.saved.as_ref()?.file_path()
     }
 
-    fn get_file_path(&self, tree_pos: TreePosition) -> Option<&str> {
-        let (_, file_diff) = self.jj_log.get_commit_and_file_diff(&tree_pos)?;
-        Some(&file_diff.path)
-    }
-
-    pub fn get_saved_selection_flat_log_idxs(&self) -> (Option<usize>, Option<usize>) {
-        let Some(saved_tree_position) = self.saved_tree_position.as_ref() else {
-            return (None, None);
+    pub fn is_saved(&self, id: &NodeId) -> bool {
+        let Some(saved) = &self.saved else {
+            return false;
         };
-
-        let commit_idx = self
-            .jj_log
-            .get_tree_commit(saved_tree_position)
-            .map(|commit| commit.flat_log_idx());
-        let file_diff_idx = self
-            .jj_log
-            .get_commit_and_file_diff(saved_tree_position)
-            .map(|(_, file_diff)| file_diff.flat_log_idx());
-
-        (commit_idx, file_diff_idx)
+        id.commit_id() == saved.commit_id()
+            && (id.kind() == NodeKind::Commit
+                || (id.kind() == NodeKind::File && id.file_path() == saved.file_path()))
     }
 
     fn is_selected_working_copy(&self) -> bool {
-        let tree_pos = self.get_selected_tree_position();
-        match self.jj_log.get_tree_commit(&tree_pos) {
-            None => false,
-            Some(commit) => commit.current_working_copy,
-        }
+        self.selected_commit()
+            .is_some_and(|commit| commit.current_working_copy)
     }
 
     fn get_bookmark_names(&self) -> Result<Vec<String>> {
@@ -383,44 +519,41 @@ impl Model {
     }
 
     fn get_file_list(&self) -> Result<Vec<String>> {
-        let cmd = JjCommand::jj_file_list(self.global_args.clone());
-        let output = cmd.run()?;
-        let names: Vec<String> = output
-            .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        Ok(names)
+        let output = JjCommand::jj_file_list(self.global_args.clone()).run()?;
+        Ok(output.split_terminator('\0').map(str::to_owned).collect())
     }
 
-    pub fn select_current_working_copy(&mut self) {
+    fn select_current_working_copy(&mut self) {
         if let Some(commit) = self.jj_log.get_current_commit() {
-            self.log_list_state.select(commit.flat_log_idx());
+            self.select(commit.id());
         }
     }
 
-    pub fn reset_log_view(&mut self) -> Result<()> {
+    fn reset_log_view(&mut self) -> Result<()> {
         self.jj_log.reset_folds();
         self.jj_log.unfold_current_commit(&self.global_args)?;
-        self.reset_log_list_selection(None)
+        self.reset_selection(None);
+        Ok(())
     }
 
-    fn log_revset_candidates(&self, with_log_idx_targets: bool) -> Vec<FuzzyCandidate> {
-        let mut candidates: Vec<FuzzyCandidate> = Vec::new();
+    fn log_revset_candidates(&self, for_selection: bool) -> Vec<Candidate> {
+        let mut candidates: Vec<Candidate> = Vec::new();
 
-        for item in &self.jj_log.log_tree {
-            let crate::log_tree::CommitOrText::Commit(commit) = item else {
-                continue;
-            };
-            let target = with_log_idx_targets.then(|| commit.flat_log_idx().to_string());
-            for display in [&commit.change_id, &commit.commit_id]
+        for commit in self.jj_log.commits() {
+            let target = for_selection.then(|| commit.commit_id.clone());
+            for display in [commit.change_id.as_str(), commit.commit_id.as_ref()]
                 .into_iter()
-                .chain(&commit.bookmarks)
-                .chain(&commit.tags)
-                .chain(&commit.workspaces)
+                .chain(
+                    commit
+                        .bookmarks
+                        .iter()
+                        .chain(&commit.tags)
+                        .chain(&commit.workspaces)
+                        .map(String::as_str),
+                )
             {
-                candidates.push(FuzzyCandidate {
-                    display: display.clone(),
+                candidates.push(Candidate {
+                    display: display.to_owned(),
                     target: target.clone(),
                 });
             }
@@ -429,405 +562,205 @@ impl Model {
         candidates
     }
 
-    pub fn select_in_revset(&mut self) {
+    fn select_in_revset(&mut self) {
         let candidates = self.log_revset_candidates(true);
-        self.start_fuzzy_input(
+        self.start_selection(
             "Select",
             candidates,
             Self::apply_select_in_revset_from_input,
         );
     }
 
-    pub fn select_by_description(&mut self) {
-        let mut candidates: Vec<FuzzyCandidate> = Vec::new();
+    fn select_by_description(&mut self) {
+        let mut candidates: Vec<Candidate> = Vec::new();
 
-        for item in &self.jj_log.log_tree {
-            let crate::log_tree::CommitOrText::Commit(commit) = item else {
-                continue;
-            };
+        for commit in self.jj_log.commits() {
             let Some(description) = &commit.description_first_line else {
                 continue;
             };
-            candidates.push(FuzzyCandidate {
+            candidates.push(Candidate {
                 display: description.clone(),
-                target: Some(commit.flat_log_idx().to_string()),
+                target: Some(commit.commit_id.clone()),
             });
         }
 
-        self.start_fuzzy_input(
+        self.start_selection(
             "Select",
             candidates,
             Self::apply_select_in_revset_from_input,
         );
     }
 
-    pub fn select_by_bookmark(&mut self) {
-        let mut candidates: Vec<FuzzyCandidate> = Vec::new();
+    fn select_by_bookmark(&mut self) {
+        let mut candidates: Vec<Candidate> = Vec::new();
 
-        for item in &self.jj_log.log_tree {
-            let crate::log_tree::CommitOrText::Commit(commit) = item else {
-                continue;
-            };
-            let target = Some(commit.flat_log_idx().to_string());
+        for commit in self.jj_log.commits() {
+            let target = Some(commit.commit_id.clone());
             for bookmark in &commit.bookmarks {
-                candidates.push(FuzzyCandidate {
+                candidates.push(Candidate {
                     display: bookmark.clone(),
                     target: target.clone(),
                 });
             }
         }
 
-        self.start_fuzzy_input(
+        self.start_selection(
             "Select",
             candidates,
             Self::apply_select_in_revset_from_input,
         );
     }
 
-    pub fn select_by_tag(&mut self) {
-        let mut candidates: Vec<FuzzyCandidate> = Vec::new();
+    fn select_by_tag(&mut self) {
+        let mut candidates: Vec<Candidate> = Vec::new();
 
-        for item in &self.jj_log.log_tree {
-            let crate::log_tree::CommitOrText::Commit(commit) = item else {
-                continue;
-            };
-            let target = Some(commit.flat_log_idx().to_string());
+        for commit in self.jj_log.commits() {
+            let target = Some(commit.commit_id.clone());
             for tag in &commit.tags {
-                candidates.push(FuzzyCandidate {
+                candidates.push(Candidate {
                     display: tag.clone(),
                     target: target.clone(),
                 });
             }
         }
 
-        self.start_fuzzy_input(
+        self.start_selection(
             "Select",
             candidates,
             Self::apply_select_in_revset_from_input,
         );
     }
 
-    pub fn select_parent_node(&mut self) -> Result<()> {
-        let tree_pos = self.get_selected_tree_position();
-        if let Some(parent_pos) = get_parent_tree_position(&tree_pos) {
-            let parent_node_idx = self.jj_log.get_tree_node(&parent_pos)?.flat_log_idx();
-            self.log_list_state.select(parent_node_idx);
+    fn select_parent_node(&mut self) -> Result<()> {
+        if let Some(parent) = self.selected().and_then(NodeId::parent) {
+            self.select(parent);
         }
         Ok(())
     }
 
-    pub fn move_in(&mut self) -> Result<()> {
-        let tree_pos = self.get_selected_tree_position();
-        let node = self.jj_log.get_tree_node(&tree_pos)?;
-        if node.is_folded() {
-            node.toggle_fold(&self.global_args)?;
-            self.sync_log_list()?;
-        }
-
-        let child_idx = self.log_list_state.selected() + 1;
-        if self
-            .log_list_tree_positions
-            .get(child_idx)
-            .is_some_and(|pos| pos.len() == tree_pos.len() + 1 && pos.starts_with(&tree_pos))
-        {
-            self.log_list_state.select(child_idx);
+    fn move_in(&mut self) -> Result<()> {
+        let Some(id) = &self.selected else {
+            return Ok(());
+        };
+        let (expanded, child) = self.jj_log.move_in(&self.global_args, id)?;
+        self.changes.log_changed |= expanded;
+        if let Some(child) = child {
+            self.select(child);
         }
         Ok(())
     }
 
-    pub fn move_out(&mut self) -> Result<()> {
-        let tree_pos = self.get_selected_tree_position();
-        if let Some(parent_pos) = get_parent_tree_position(&tree_pos) {
-            let parent = self.jj_log.get_tree_node(&parent_pos)?;
-            let parent_idx = parent.flat_log_idx();
-            parent.toggle_fold(&self.global_args)?;
-            self.sync_log_list()?;
-            self.log_list_state.select(parent_idx);
+    fn move_out(&mut self) -> Result<()> {
+        if let Some(parent) = self.selected().and_then(NodeId::parent) {
+            self.toggle_fold(parent)?;
         }
         Ok(())
     }
 
-    pub fn toggle_current_fold(&mut self) -> Result<()> {
-        let tree_pos = self.get_selected_tree_position();
-        let log_list_selected_idx = self.jj_log.toggle_fold(&self.global_args, &tree_pos)?;
-        self.sync_log_list()?;
-        self.log_list_state.select(log_list_selected_idx);
+    fn toggle_current_fold(&mut self) -> Result<()> {
+        let Some(id) = self.selected() else {
+            return Ok(());
+        };
+        let target = if id.kind() == NodeKind::Line {
+            id.parent().unwrap()
+        } else {
+            id.clone()
+        };
+        self.toggle_fold(target)
+    }
+
+    fn toggle_fold(&mut self, id: NodeId) -> Result<()> {
+        self.jj_log.toggle_fold(&self.global_args, &id)?;
+        self.changes.log_changed = true;
+        self.select(id);
         Ok(())
     }
 
     pub fn clear(&mut self) {
-        self.state = State::Running;
-        self.text_input = None;
-        self.info_list = None;
-        self.saved_tree_position = None;
-        self.saved_change_id = None;
-        self.saved_file_path = None;
-        self.command_keys.clear();
+        self.changes.cleared = true;
+        self.pending_prompt = None;
+        self.set_info(None);
+        self.saved = None;
+        self.command_tree.clear();
         self.queued_jj_commands.clear();
-        self.accumulated_command_output.clear();
+        self.command_output.clear();
     }
 
     /// User cancelled an action (e.g., closed editor without entering input).
-    /// The command key sequence is automatically cleared by `handle_command_key`
-    /// when the action is triggered, so we don't need to clear it here.
     fn cancelled(&mut self) -> Result<()> {
-        self.info_list = Some(Text::from("Cancelled"));
+        self.show_message("Cancelled");
         Ok(())
     }
 
     /// The selected or saved change is invalid for this operation (e.g., no
     /// change selected, or the saved selection from a two-step command is missing).
-    /// The command key sequence is automatically cleared by `handle_command_key`
-    /// when the action is triggered, so we don't need to clear it here.
     fn invalid_selection(&mut self) -> Result<()> {
-        self.info_list = Some(Text::from("Invalid selection"));
+        self.show_message("Invalid selection");
         Ok(())
     }
 
     fn display_error_lines(&mut self, err: &anyhow::Error) {
-        self.info_list = Some(err.to_string().into_text().unwrap());
+        self.set_info(Some(InfoState::Error(err.to_string())));
     }
 
-    fn start_text_input(
-        &mut self,
-        prompt: &str,
-        initial_text: &str,
-        on_submit: impl FnOnce(&mut Model, String) -> Result<()> + 'static,
-    ) {
-        let mut textarea = TextArea::new(vec![initial_text.to_string()]);
-        textarea.move_cursor(CursorMove::End);
-        textarea.set_cursor_line_style(Style::default());
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.pending_prompt.as_ref().map(|pending| &pending.prompt)
+    }
 
-        self.info_list = None;
-        self.state = State::EnteringText;
-        self.text_input = Some(TextInputSession {
-            prompt: prompt.to_string(),
-            textarea,
+    fn start_prompt(
+        &mut self,
+        title: &'static str,
+        kind: PromptKind,
+        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + 'static,
+    ) {
+        self.set_info(None);
+        self.pending_prompt = Some(PendingPrompt {
+            prompt: Prompt { title, kind },
             on_submit: Box::new(on_submit),
-            fuzzy: None,
         });
     }
 
-    pub fn submit_text_input(&mut self) -> Result<()> {
-        self.state = State::Running;
-        let Some(session) = self.text_input.take() else {
-            return Ok(());
-        };
-
-        let maybe_value = match &session.fuzzy {
-            Some(fuzzy) => {
-                if fuzzy.filtered.is_empty() {
-                    self.cancelled()?;
-                    None
-                } else {
-                    let selected = &fuzzy.filtered[fuzzy.selected];
-                    let candidate = &fuzzy.candidates[selected.candidate_index];
-                    Some(
-                        candidate
-                            .target
-                            .clone()
-                            .unwrap_or_else(|| candidate.display.clone()),
-                    )
-                }
-            }
-            None => {
-                let value = session.textarea.lines()[0].trim().to_string();
-                if value.is_empty() {
-                    self.cancelled()?;
-                    None
-                } else {
-                    Some(value)
-                }
-            }
-        };
-
-        if let Some(value) = maybe_value {
-            (session.on_submit)(self, value)?;
-        }
-        Ok(())
-    }
-
-    pub fn forward_text_input_key(&mut self, key: KeyEvent) {
-        if let Some(session) = self.text_input.as_mut() {
-            session.textarea.input(key);
-        }
-    }
-
-    /// Inserts pasted text into the active text input, joining its lines with spaces since the
-    /// input holds a single line
-    pub fn paste_text_input(&mut self, text: &str) {
-        if let Some(session) = self.text_input.as_mut() {
-            let lines: Vec<_> = text
-                .split(['\r', '\n'])
-                .filter(|line| !line.is_empty())
-                .collect();
-            session.textarea.insert_str(lines.join(" "));
-            self.update_fuzzy_filter();
-        }
-    }
-
-    fn start_fuzzy_input(
+    fn start_text_prompt(
         &mut self,
-        prompt: &str,
-        mut candidates: Vec<FuzzyCandidate>,
-        on_submit: impl FnOnce(&mut Model, String) -> Result<()> + 'static,
+        title: &'static str,
+        initial: impl Into<String>,
+        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + 'static,
+    ) {
+        self.start_prompt(
+            title,
+            PromptKind::Text {
+                initial: initial.into(),
+            },
+            on_submit,
+        );
+    }
+
+    fn start_selection(
+        &mut self,
+        title: &'static str,
+        mut candidates: Vec<Candidate>,
+        on_submit: impl FnOnce(&mut Session, String) -> Result<()> + 'static,
     ) {
         if candidates.is_empty() {
-            self.start_text_input(prompt, "", on_submit);
+            self.start_text_prompt(title, "", on_submit);
             return;
         }
-
         candidates.sort_by(|a, b| b.display.cmp(&a.display));
         candidates.dedup();
-
-        let mut textarea = TextArea::new(vec![String::new()]);
-        textarea.move_cursor(CursorMove::End);
-        textarea.set_cursor_line_style(Style::default());
-
-        let filtered: Vec<FilteredCandidate> = candidates
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| FilteredCandidate {
-                candidate_index: idx,
-                score: 0,
-                match_positions: Vec::new(),
-            })
-            .collect();
-        let selected = filtered.len().saturating_sub(1);
-
-        self.info_list = None;
-        self.state = State::EnteringText;
-        self.text_input = Some(TextInputSession {
-            prompt: prompt.to_string(),
-            textarea,
-            on_submit: Box::new(on_submit),
-            fuzzy: Some(FuzzyFinderState {
-                candidates,
-                filtered,
-                selected,
-            }),
-        });
+        self.start_prompt(title, PromptKind::Select { candidates }, on_submit);
     }
 
-    pub fn update_fuzzy_filter(&mut self) {
-        use fuzzy_matcher::FuzzyMatcher;
-        use fuzzy_matcher::skim::SkimMatcherV2;
-
-        let Some(session) = self.text_input.as_mut() else {
-            return;
+    pub fn submit_prompt(&mut self, answer: Option<Answer>) -> Result<()> {
+        let Some(pending) = self.pending_prompt.take() else {
+            return Ok(());
         };
-        let Some(fuzzy) = session.fuzzy.as_mut() else {
-            return;
+        let Some(answer) = answer else {
+            return self.cancelled();
         };
-
-        let query = session.textarea.lines()[0].trim().to_string();
-        if query.is_empty() {
-            fuzzy.filtered = fuzzy
-                .candidates
-                .iter()
-                .enumerate()
-                .map(|(idx, _)| FilteredCandidate {
-                    candidate_index: idx,
-                    score: 0,
-                    match_positions: Vec::new(),
-                })
-                .collect();
-            fuzzy.selected = fuzzy.filtered.len().saturating_sub(1);
-            return;
-        }
-
-        let matcher = SkimMatcherV2::default();
-        let mut filtered: Vec<FilteredCandidate> = fuzzy
-            .candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, candidate)| {
-                let (score, positions) = matcher.fuzzy_indices(&candidate.display, &query)?;
-                Some(FilteredCandidate {
-                    candidate_index: idx,
-                    score,
-                    match_positions: positions,
-                })
-            })
-            .collect();
-
-        filtered.sort_by_key(|f| f.score);
-
-        fuzzy.filtered = filtered;
-        if fuzzy.filtered.is_empty() {
-            fuzzy.selected = 0;
-        } else {
-            fuzzy.selected = fuzzy.filtered.len() - 1;
-        }
-    }
-
-    pub fn move_fuzzy_selection_up(&mut self) {
-        let Some(session) = self.text_input.as_mut() else {
-            return;
+        let Some(value) = pending.prompt.resolve(answer)? else {
+            return self.cancelled();
         };
-        let Some(fuzzy) = session.fuzzy.as_mut() else {
-            return;
-        };
-        if fuzzy.filtered.is_empty() {
-            return;
-        }
-        if fuzzy.selected == 0 {
-            fuzzy.selected = fuzzy.filtered.len() - 1;
-        } else {
-            fuzzy.selected -= 1;
-        }
-    }
-
-    pub fn move_fuzzy_selection_down(&mut self) {
-        let Some(session) = self.text_input.as_mut() else {
-            return;
-        };
-        let Some(fuzzy) = session.fuzzy.as_mut() else {
-            return;
-        };
-        if fuzzy.filtered.is_empty() {
-            return;
-        }
-        if fuzzy.selected >= fuzzy.filtered.len() - 1 {
-            fuzzy.selected = 0;
-        } else {
-            fuzzy.selected += 1;
-        }
-    }
-
-    pub fn page_fuzzy_selection_up(&mut self) {
-        let Some(session) = self.text_input.as_mut() else {
-            return;
-        };
-        let Some(fuzzy) = session.fuzzy.as_mut() else {
-            return;
-        };
-        if fuzzy.filtered.is_empty() {
-            return;
-        }
-        let page = self.fuzzy_viewport_height.max(1);
-        fuzzy.selected = fuzzy.selected.saturating_sub(page);
-    }
-
-    pub fn page_fuzzy_selection_down(&mut self) {
-        let Some(session) = self.text_input.as_mut() else {
-            return;
-        };
-        let Some(fuzzy) = session.fuzzy.as_mut() else {
-            return;
-        };
-        if fuzzy.filtered.is_empty() {
-            return;
-        }
-        let page = self.fuzzy_viewport_height.max(1);
-        fuzzy.selected = (fuzzy.selected + page).min(fuzzy.filtered.len() - 1);
-    }
-
-    pub fn has_active_fuzzy(&self) -> bool {
-        self.text_input
-            .as_ref()
-            .and_then(|s| s.fuzzy.as_ref())
-            .is_some()
+        (pending.on_submit)(self, value).or_else(|err| self.handle_error(err))
     }
 
     fn apply_set_revset_from_input(&mut self, new_revset: String) -> Result<()> {
@@ -840,23 +773,26 @@ impl Model {
                 self.revset = old_revset;
             }
             Ok(()) => {
-                self.info_list = Some(Text::from(format!("Revset set to '{}'", self.revset)));
+                self.show_message(format!("Revset set to '{}'", self.revset));
             }
         }
         Ok(())
     }
 
-    pub fn set_revset(&mut self, mode: SetRevsetMode) {
+    fn set_revset(&mut self, mode: SetRevsetMode) {
         match mode {
             SetRevsetMode::Custom => {
-                let initial_text = self.revset.clone();
-                self.start_text_input("Revset", &initial_text, Self::apply_set_revset_from_input);
+                self.start_text_prompt(
+                    "Revset",
+                    self.revset.clone(),
+                    Self::apply_set_revset_from_input,
+                );
             }
             SetRevsetMode::Default => {
                 let _ = self.apply_set_revset_from_input(DEFAULT_REVSET.to_string());
             }
             SetRevsetMode::JjDefault => {
-                match JjCommand::jj_config_get_revsets_log(&self.global_args.repository) {
+                match JjCommand::jj_config_get_revsets_log(&self.global_args) {
                     Ok(revset) => {
                         let _ = self.apply_set_revset_from_input(revset);
                     }
@@ -898,92 +834,56 @@ impl Model {
         }
     }
 
-    pub fn start_describe_input(&mut self) -> Result<()> {
-        if self.get_selected_change_id().is_none() {
+    fn start_describe_input(&mut self) -> Result<()> {
+        let Some(commit) = self.selected_commit() else {
             return self.invalid_selection();
-        }
-        let tree_pos = self.get_selected_tree_position();
-        let initial_description = self
-            .jj_log
-            .get_tree_commit(&tree_pos)
-            .and_then(|commit| commit.description_first_line.as_deref())
-            .unwrap_or("")
-            .to_string();
-        self.start_text_input("Describe", &initial_description, Self::set_description);
+        };
+        let change_id = commit.change_id.clone();
+        let initial = commit.description_first_line.clone().unwrap_or_default();
+        self.start_text_prompt("Describe", initial, move |model, message| {
+            let cmd = JjCommand::jj_describe_with_message(
+                &change_id,
+                &message,
+                model.global_args.clone(),
+            );
+            model.queue_jj_command(cmd)
+        });
         Ok(())
     }
 
-    pub fn set_description(&mut self, message: String) -> Result<()> {
+    fn clear_description(&mut self) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
-
-        let cmd =
-            JjCommand::jj_describe_with_message(change_id, &message, self.global_args.clone());
+        let cmd = JjCommand::jj_describe_with_message(change_id, "", self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    fn apply_select_in_revset_from_input(&mut self, index: String) -> Result<()> {
-        if let Ok(idx) = index.parse::<usize>() {
-            self.log_list_state.select(idx);
-        }
+    fn apply_select_in_revset_from_input(&mut self, commit_id: String) -> Result<()> {
+        self.select(NodeId::commit(commit_id.into()));
         Ok(())
     }
 
-    pub fn show_help(&mut self) {
-        self.info_list = Some(self.command_tree.get_help());
-    }
-
-    pub fn handle_command_key(&mut self, key_code: KeyCode) -> Option<Message> {
-        self.command_keys.push(key_code);
-
-        let node = match self.command_tree.get_node(&self.command_keys) {
-            None => {
-                self.command_keys.pop();
-                display_unbound_error_lines(
-                    &mut self.info_list,
-                    &key_code,
-                    self.command_keys.is_empty(),
-                );
-                return None;
-            }
-            Some(node) => node,
-        };
-        if let Some(children) = &node.children {
-            self.info_list = Some(children.get_help());
-        }
-        if let Some(message) = node.action {
-            if node.children.is_none() {
-                self.command_keys.clear();
-            }
-            return Some(message);
-        }
-        None
-    }
-
-    pub fn save_selection(&mut self) -> Result<()> {
-        let Some(change_id) = self.get_selected_change_id() else {
+    fn save_selection(&mut self) -> Result<()> {
+        if self.selected_commit().is_none() {
             self.clear();
             return self.invalid_selection();
-        };
-        self.saved_change_id = Some(change_id.to_string());
-        self.saved_file_path = self.get_selected_file_path().map(String::from);
-        self.saved_tree_position = Some(self.get_selected_tree_position());
-
+        }
+        self.saved = self.selected.clone();
         Ok(())
     }
 
-    pub fn open_file(&mut self, terminal: &mut Terminal) -> Result<()> {
-        let tree_pos = self.get_selected_tree_position();
-        let Some((commit, file_diff)) = self.jj_log.get_commit_and_file_diff(&tree_pos) else {
+    fn open_file(&mut self, open: impl FnOnce(FileToOpen<'_>) -> Result<()>) -> Result<()> {
+        let (Some(commit), Some(file_path)) =
+            (self.selected_commit(), self.get_selected_file_path())
+        else {
             return self.invalid_selection();
         };
-        let file_path = &file_diff.path;
 
         if commit.current_working_copy {
-            let full_path = format!("{}/{}", self.global_args.repository, file_path);
-            open_file_in_editor(terminal, &full_path)?;
-            self.info_list = Some(Text::from(format!("Opened {file_path}")));
+            let full_path = Path::new(&self.global_args.repository).join(file_path);
+            open(FileToOpen::WorkingCopy(&full_path))?;
+            self.show_message(format!("Opened {file_path}"));
             return Ok(());
         }
 
@@ -992,22 +892,17 @@ impl Model {
         let contents =
             JjCommand::jj_file_show(commit_id, file_path, self.global_args.clone()).run()?;
 
-        let temp_dir = tempfile::Builder::new()
-            .prefix(&format!("majjit-{change_id}-{commit_id}-"))
-            .tempdir()?;
-        let target_path = temp_dir.path().join(file_path);
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target_path, contents)?;
-        open_file_in_editor(terminal, &target_path.to_string_lossy())?;
-        self.info_list = Some(Text::from(format!(
-            "Opened {file_path} @ {change_id} (read-only copy)"
-        )));
+        open(FileToOpen::Revision {
+            path: Path::new(file_path),
+            change_id,
+            commit_id,
+            contents: &contents,
+        })?;
+        self.show_message(format!("Opened {file_path} @ {change_id} (read-only copy)"));
         Ok(())
     }
 
-    pub fn jj_abandon(&mut self, mode: AbandonMode) -> Result<()> {
+    fn jj_abandon(&mut self, mode: AbandonMode) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1020,7 +915,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_absorb(&mut self, mode: AbsorbMode) -> Result<()> {
+    fn jj_absorb(&mut self, mode: AbsorbMode) -> Result<()> {
         let (from_change_id, maybe_into_change_id, maybe_file_path) = match mode {
             AbsorbMode::Default => {
                 let Some(from_change_id) = self.get_selected_change_id() else {
@@ -1052,24 +947,14 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    fn apply_bookmark_create_from_input(&mut self, bookmark_names: String) -> Result<()> {
-        let Some(change_id) = self.get_selected_change_id() else {
+    fn jj_bookmark_create(&mut self) -> Result<()> {
+        let Some(change_id) = self.get_selected_change_id().map(str::to_owned) else {
             return self.invalid_selection();
         };
-        let cmd =
-            JjCommand::jj_bookmark_create(&bookmark_names, change_id, self.global_args.clone());
-        self.queue_jj_command(cmd)
-    }
-
-    pub fn jj_bookmark_create(&mut self) -> Result<()> {
-        if self.get_selected_change_id().is_none() {
-            return self.invalid_selection();
-        }
-        self.start_text_input(
-            "Bookmark create",
-            "",
-            Self::apply_bookmark_create_from_input,
-        );
+        self.start_text_prompt("Bookmark create", "", move |model, names| {
+            let cmd = JjCommand::jj_bookmark_create(&names, &change_id, model.global_args.clone());
+            model.queue_jj_command(cmd)
+        });
         Ok(())
     }
 
@@ -1078,13 +963,10 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_delete(&mut self) -> Result<()> {
+    fn jj_bookmark_delete(&mut self) -> Result<()> {
         let bookmarks = self.get_bookmark_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input(
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection(
             "Bookmark delete",
             candidates,
             Self::apply_bookmark_delete_from_input,
@@ -1105,19 +987,16 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_forget(&mut self, include_remotes: bool) -> Result<()> {
+    fn jj_bookmark_forget(&mut self, include_remotes: bool) -> Result<()> {
         let bookmarks = self.get_bookmark_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmark forget", candidates, move |model, names| {
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmark forget", candidates, move |model, names| {
             model.apply_bookmark_forget_from_input(names, include_remotes)
         });
         Ok(())
     }
 
-    pub fn jj_bookmark_advance(&mut self, skip_empty: bool) -> Result<()> {
+    fn jj_bookmark_advance(&mut self, skip_empty: bool) -> Result<()> {
         let Some(to_change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1126,7 +1005,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_move(&mut self) -> Result<()> {
+    fn jj_bookmark_move(&mut self) -> Result<()> {
         let Some(from_change_id) = self.get_saved_change_id() else {
             return self.invalid_selection();
         };
@@ -1151,14 +1030,11 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_rename(&mut self) -> Result<()> {
+    fn jj_bookmark_rename(&mut self) -> Result<()> {
         let bookmarks = self.get_bookmark_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmark rename from", candidates, |model, old_name| {
-            model.start_text_input("Bookmark to", "", move |model, new_name| {
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmark rename from", candidates, |model, old_name| {
+            model.start_text_prompt("Bookmark to", "", move |model, new_name| {
                 model.apply_bookmark_rename_from_input(old_name, new_name)
             });
             Ok(())
@@ -1166,25 +1042,15 @@ impl Model {
         Ok(())
     }
 
-    fn apply_bookmark_set_from_input(&mut self, bookmark_names: String) -> Result<()> {
-        let Some(change_id) = self.get_selected_change_id() else {
+    fn jj_bookmark_set(&mut self) -> Result<()> {
+        let Some(change_id) = self.get_selected_change_id().map(str::to_owned) else {
             return self.invalid_selection();
         };
-        let cmd = JjCommand::jj_bookmark_set(&bookmark_names, change_id, self.global_args.clone());
-        self.queue_jj_command(cmd)
-    }
-
-    pub fn jj_bookmark_set(&mut self) -> Result<()> {
-        if self.get_selected_change_id().is_none() {
-            return self.invalid_selection();
-        }
         let bookmarks = self.get_bookmark_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmark set", candidates, |model, names| {
-            model.apply_bookmark_set_from_input(names)
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmark set", candidates, move |model, names| {
+            let cmd = JjCommand::jj_bookmark_set(&names, &change_id, model.global_args.clone());
+            model.queue_jj_command(cmd)
         });
         Ok(())
     }
@@ -1194,13 +1060,10 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_track(&mut self) -> Result<()> {
+    fn jj_bookmark_track(&mut self) -> Result<()> {
         let bookmarks = self.get_untracked_remote_bookmarks()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input(
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection(
             "Bookmark track",
             candidates,
             Self::apply_bookmark_track_from_input,
@@ -1213,13 +1076,10 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_bookmark_untrack(&mut self) -> Result<()> {
+    fn jj_bookmark_untrack(&mut self) -> Result<()> {
         let bookmarks = self.get_tracked_remote_bookmarks()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input(
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection(
             "Bookmark untrack",
             candidates,
             Self::apply_bookmark_untrack_from_input,
@@ -1227,71 +1087,56 @@ impl Model {
         Ok(())
     }
 
-    pub fn jj_bookmark_list_all(&mut self) -> Result<()> {
+    fn jj_bookmark_list_all(&mut self) -> Result<()> {
         let bookmarks = self.get_all_bookmark_display_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmarks (all)", candidates, |_, _| Ok(()));
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmarks (all)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
-    pub fn jj_bookmark_list_local(&mut self) -> Result<()> {
+    fn jj_bookmark_list_local(&mut self) -> Result<()> {
         let bookmarks = self.get_local_only_bookmark_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmarks (local)", candidates, |_, _| Ok(()));
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmarks (local)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
-    pub fn jj_bookmark_list_tracked(&mut self) -> Result<()> {
+    fn jj_bookmark_list_tracked(&mut self) -> Result<()> {
         let bookmarks = self.get_tracked_remote_bookmarks()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmarks (tracked remote)", candidates, |_, _| Ok(()));
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmarks (tracked remote)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
-    pub fn jj_bookmark_list_untracked(&mut self) -> Result<()> {
+    fn jj_bookmark_list_untracked(&mut self) -> Result<()> {
         let bookmarks = self.get_untracked_remote_bookmarks()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmarks (untracked remote)", candidates, |_, _| Ok(()));
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmarks (untracked remote)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
-    pub fn jj_bookmark_list_conflicted(&mut self) -> Result<()> {
+    fn jj_bookmark_list_conflicted(&mut self) -> Result<()> {
         let bookmarks = self.get_conflicted_bookmark_names()?;
-        let candidates = bookmarks
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("Bookmarks (conflicted)", candidates, |_, _| Ok(()));
+        let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("Bookmarks (conflicted)", candidates, |_, _| Ok(()));
         Ok(())
     }
 
-    pub fn jj_commit(&mut self) -> Result<()> {
+    fn jj_commit(&mut self) -> Result<()> {
         let maybe_file_path = self.get_selected_file_path();
-        let cmd = InteractiveJjCommand::jj_commit(maybe_file_path, self.global_args.clone());
+        let cmd = JjEffect::jj_commit(maybe_file_path, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_describe(&mut self) -> Result<()> {
+    fn jj_describe(&mut self) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
-        let cmd = InteractiveJjCommand::jj_describe(change_id, self.global_args.clone());
+        let cmd = JjEffect::jj_describe(change_id, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_duplicate(
+    fn jj_duplicate(
         &mut self,
         destination_type: DuplicateDestinationType,
         destination: DuplicateDestination,
@@ -1334,7 +1179,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_edit(&mut self) -> Result<()> {
+    fn jj_edit(&mut self) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1347,17 +1192,17 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_edit_target(&mut self) -> Result<()> {
+    fn jj_edit_target(&mut self) -> Result<()> {
         let candidates = self.log_revset_candidates(false);
-        self.start_fuzzy_input("Edit", candidates, Self::apply_edit_target_from_input);
+        self.start_selection("Edit", candidates, Self::apply_edit_target_from_input);
         Ok(())
     }
 
-    pub fn jj_evolog(&mut self, patch: bool) -> Result<()> {
+    fn jj_evolog(&mut self, patch: bool) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
-        let cmd = InteractiveJjCommand::jj_evolog(change_id, patch, self.global_args.clone());
+        let cmd = JjEffect::jj_evolog(change_id, patch, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
@@ -1366,17 +1211,14 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_file_track(&mut self) -> Result<()> {
+    fn jj_file_track(&mut self) -> Result<()> {
         let files = self.get_file_list()?;
-        let candidates = files
-            .into_iter()
-            .map(FuzzyCandidate::from_display)
-            .collect();
-        self.start_fuzzy_input("File track", candidates, Self::apply_file_track_from_input);
+        let candidates = files.into_iter().map(Candidate::from_display).collect();
+        self.start_selection("File track", candidates, Self::apply_file_track_from_input);
         Ok(())
     }
 
-    pub fn jj_file_untrack(&mut self) -> Result<()> {
+    fn jj_file_untrack(&mut self) -> Result<()> {
         let Some(file_path) = self.get_selected_file_path() else {
             return self.invalid_selection();
         };
@@ -1392,29 +1234,23 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_git_fetch(&mut self, mode: GitFetchMode) -> Result<()> {
+    fn jj_git_fetch(&mut self, mode: GitFetchMode) -> Result<()> {
         let (flag, value): (Option<&str>, Option<String>) = match mode {
             GitFetchMode::Default => (None, None),
             GitFetchMode::AllRemotes => (Some("--all-remotes"), None),
             GitFetchMode::Tracked => (Some("--tracked"), None),
             GitFetchMode::Branch => {
                 let bookmarks = self.get_bookmark_names()?;
-                let candidates = bookmarks
-                    .into_iter()
-                    .map(FuzzyCandidate::from_display)
-                    .collect();
-                self.start_fuzzy_input("Fetch branch", candidates, |model, branch| {
+                let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+                self.start_selection("Fetch branch", candidates, |model, branch| {
                     model.apply_git_fetch_from_input(Some("-b"), branch)
                 });
                 return Ok(());
             }
             GitFetchMode::Remote => {
                 let remotes = self.get_git_remote_names()?;
-                let candidates = remotes
-                    .into_iter()
-                    .map(FuzzyCandidate::from_display)
-                    .collect();
-                self.start_fuzzy_input("Fetch remote", candidates, |model, remote| {
+                let candidates = remotes.into_iter().map(Candidate::from_display).collect();
+                self.start_selection("Fetch remote", candidates, |model, remote| {
                     model.apply_git_fetch_from_input(Some("--remote"), remote)
                 });
                 return Ok(());
@@ -1439,7 +1275,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_git_push(&mut self, mode: GitPushMode) -> Result<()> {
+    fn jj_git_push(&mut self, mode: GitPushMode) -> Result<()> {
         let (flag, value) = match mode {
             GitPushMode::Default => (None, None),
             GitPushMode::All => (Some("--all"), None),
@@ -1462,18 +1298,15 @@ impl Model {
                     return self.invalid_selection();
                 };
                 let change_id = change_id.to_string();
-                self.start_text_input("Bookmark name", "", move |model, name| {
+                self.start_text_prompt("Bookmark name", "", move |model, name| {
                     model.apply_git_push_named_from_input(change_id, name)
                 });
                 return Ok(());
             }
             GitPushMode::Bookmark => {
                 let bookmarks = self.get_bookmark_names()?;
-                let candidates = bookmarks
-                    .into_iter()
-                    .map(FuzzyCandidate::from_display)
-                    .collect();
-                self.start_fuzzy_input("Push bookmark", candidates, |model, bookmark| {
+                let candidates = bookmarks.into_iter().map(Candidate::from_display).collect();
+                self.start_selection("Push bookmark", candidates, |model, bookmark| {
                     model.apply_git_push_from_input(Some("-b"), bookmark)
                 });
                 return Ok(());
@@ -1483,7 +1316,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_interdiff(&mut self, mode: InterdiffMode) -> Result<()> {
+    fn jj_interdiff(&mut self, mode: InterdiffMode) -> Result<()> {
         let (from, to, maybe_file_path) = match mode {
             InterdiffMode::FromSelection => {
                 let Some(from_change_id) = self.get_selected_change_id() else {
@@ -1508,8 +1341,7 @@ impl Model {
             }
         };
 
-        let cmd =
-            InteractiveJjCommand::jj_interdiff(from, to, maybe_file_path, self.global_args.clone());
+        let cmd = JjEffect::jj_interdiff(from, to, maybe_file_path, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
@@ -1523,7 +1355,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_metaedit(&mut self, action: MetaeditAction) -> Result<()> {
+    fn jj_metaedit(&mut self, action: MetaeditAction) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1535,14 +1367,14 @@ impl Model {
             MetaeditAction::ForceRewrite => ("--force-rewrite", None),
             MetaeditAction::SetAuthor => {
                 let change_id = change_id.to_string();
-                self.start_text_input("Author", "", move |model, author| {
+                self.start_text_prompt("Author", "", move |model, author| {
                     model.apply_metaedit_from_input(change_id, "--author", author)
                 });
                 return Ok(());
             }
             MetaeditAction::SetAuthorTimestamp => {
                 let change_id = change_id.to_string();
-                self.start_text_input("Author timestamp", "", move |model, timestamp| {
+                self.start_text_prompt("Author timestamp", "", move |model, timestamp| {
                     model.apply_metaedit_from_input(change_id, "--author-timestamp", timestamp)
                 });
                 return Ok(());
@@ -1554,7 +1386,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_new(&mut self, mode: NewMode) -> Result<()> {
+    fn jj_new(&mut self, mode: NewMode) -> Result<()> {
         let cmd = match mode {
             NewMode::Default => {
                 let Some(change_id) = self.get_selected_change_id() else {
@@ -1585,15 +1417,15 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_new_after_trunk_sync(&mut self) -> Result<()> {
+    fn jj_new_after_trunk_sync(&mut self) -> Result<()> {
         let fetch_cmd = JjCommand::jj_git_fetch(None, None, self.global_args.clone());
         let new_cmd = JjCommand::jj_new("local_trunk()", &[], self.global_args.clone());
         self.queue_jj_commands(vec![fetch_cmd.into(), new_cmd.into()])
     }
 
-    pub fn jj_new_at_target(&mut self) -> Result<()> {
+    fn jj_new_at_target(&mut self) -> Result<()> {
         let candidates = self.log_revset_candidates(false);
-        self.start_fuzzy_input("New after", candidates, Self::apply_new_from_input);
+        self.start_selection("New after", candidates, Self::apply_new_from_input);
         Ok(())
     }
 
@@ -1602,8 +1434,8 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_new_revsets(&mut self) -> Result<()> {
-        self.start_text_input("Revsets", "", Self::apply_new_from_input);
+    fn jj_new_revsets(&mut self) -> Result<()> {
+        self.start_text_prompt("Revsets", "", Self::apply_new_from_input);
         Ok(())
     }
 
@@ -1628,14 +1460,14 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_next_prev(
+    fn jj_next_prev(
         &mut self,
         direction: NextPrevDirection,
         mode: NextPrevMode,
         offset: bool,
     ) -> Result<()> {
         if offset {
-            self.start_text_input("Offset", "", move |model, offset| {
+            self.start_text_prompt("Offset", "", move |model, offset| {
                 model.apply_next_prev_from_input(direction, mode, offset)
             });
             return Ok(());
@@ -1661,7 +1493,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_parallelize(&mut self, source: ParallelizeSource) -> Result<()> {
+    fn jj_parallelize(&mut self, source: ParallelizeSource) -> Result<()> {
         let revset = match source {
             ParallelizeSource::Range => {
                 let Some(from_change_id) = self.get_saved_change_id() else {
@@ -1673,7 +1505,11 @@ impl Model {
                 format!("{}::{}", from_change_id, to_change_id)
             }
             ParallelizeSource::Revset => {
-                self.start_text_input("Parallelize revset", "", Self::apply_parallelize_from_input);
+                self.start_text_prompt(
+                    "Parallelize revset",
+                    "",
+                    Self::apply_parallelize_from_input,
+                );
                 return Ok(());
             }
             ParallelizeSource::Selection => {
@@ -1687,7 +1523,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_rebase(
+    fn jj_rebase(
         &mut self,
         source_type: RebaseSourceType,
         destination_type: RebaseDestinationType,
@@ -1727,13 +1563,13 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_rebase_target_fuzzy(
+    fn jj_rebase_target_fuzzy(
         &mut self,
         source_type: RebaseSourceType,
         destination_type: RebaseDestinationType,
     ) -> Result<()> {
         let candidates = self.log_revset_candidates(false);
-        self.start_fuzzy_input("Rebase target", candidates, move |model, destination| {
+        self.start_selection("Rebase target", candidates, move |model, destination| {
             model.apply_rebase_target_from_input(source_type, destination_type, destination)
         });
         Ok(())
@@ -1749,13 +1585,13 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_custom(&mut self) -> Result<()> {
-        self.start_text_input("Jj args", "", Self::apply_custom_from_input);
+    fn jj_custom(&mut self) -> Result<()> {
+        self.start_text_prompt("Jj args", "", Self::apply_custom_from_input);
         Ok(())
     }
 
-    pub fn jj_rebase_custom(&mut self) -> Result<()> {
-        self.start_text_input("Rebase args", "", Self::apply_rebase_custom_from_input);
+    fn jj_rebase_custom(&mut self) -> Result<()> {
+        self.start_text_prompt("Rebase args", "", Self::apply_rebase_custom_from_input);
         Ok(())
     }
 
@@ -1788,7 +1624,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_rebase_selected_branch_onto_trunk(&mut self) -> Result<()> {
+    fn jj_rebase_selected_branch_onto_trunk(&mut self) -> Result<()> {
         let Some(source_change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1803,7 +1639,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_rebase_selected_branch_onto_trunk_sync(&mut self) -> Result<()> {
+    fn jj_rebase_selected_branch_onto_trunk_sync(&mut self) -> Result<()> {
         let Some(source_change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1819,22 +1655,21 @@ impl Model {
         self.queue_jj_commands(vec![fetch_cmd.into(), rebase_cmd.into()])
     }
 
-    pub fn jj_redo(&mut self) -> Result<()> {
+    fn jj_redo(&mut self) -> Result<()> {
         let cmd = JjCommand::jj_redo(self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_resolve(&mut self) -> Result<()> {
+    fn jj_resolve(&mut self) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
         let maybe_file_path = self.get_selected_file_path();
-        let cmd =
-            InteractiveJjCommand::jj_resolve(change_id, maybe_file_path, self.global_args.clone());
+        let cmd = JjEffect::jj_resolve(change_id, maybe_file_path, self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_restore(&mut self, mode: RestoreMode) -> Result<()> {
+    fn jj_restore(&mut self, mode: RestoreMode) -> Result<()> {
         let (flags, maybe_file_path) = match mode {
             RestoreMode::ChangesIn => {
                 let Some(change_id) = self.get_selected_change_id() else {
@@ -1884,7 +1719,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_revert(
+    fn jj_revert(
         &mut self,
         revision: RevertRevision,
         destination_type: RevertDestinationType,
@@ -1928,7 +1763,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_sign(&mut self, action: SignAction, range: bool) -> Result<()> {
+    fn jj_sign(&mut self, action: SignAction, range: bool) -> Result<()> {
         let revset = if range {
             let Some(from_change_id) = self.get_saved_change_id() else {
                 return self.invalid_selection();
@@ -1952,7 +1787,7 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_simplify_parents(&mut self, mode: SimplifyParentsMode) -> Result<()> {
+    fn jj_simplify_parents(&mut self, mode: SimplifyParentsMode) -> Result<()> {
         let Some(change_id) = self.get_selected_change_id() else {
             return self.invalid_selection();
         };
@@ -1964,11 +1799,10 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_squash(&mut self, mode: SquashMode) -> Result<()> {
+    fn jj_squash(&mut self, mode: SquashMode) -> Result<()> {
         let cmd: QueuedJjCommand = match mode {
             SquashMode::Default => {
-                let tree_pos = self.get_selected_tree_position();
-                let Some(commit) = self.jj_log.get_tree_commit(&tree_pos) else {
+                let Some(commit) = self.selected_commit() else {
                     return self.invalid_selection();
                 };
                 let maybe_file_path = self.get_selected_file_path();
@@ -1981,7 +1815,7 @@ impl Model {
                     )
                     .into()
                 } else {
-                    InteractiveJjCommand::jj_squash(
+                    JjEffect::jj_squash(
                         &commit.change_id,
                         maybe_file_path,
                         self.global_args.clone(),
@@ -1997,7 +1831,7 @@ impl Model {
                 let Some(into_change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
                 };
-                InteractiveJjCommand::jj_squash_into(
+                JjEffect::jj_squash_into(
                     from_change_id,
                     into_change_id,
                     maybe_file_path,
@@ -2011,11 +1845,11 @@ impl Model {
     }
 
     fn apply_split_custom_from_input(&mut self, args: String) -> Result<()> {
-        let cmd = InteractiveJjCommand::jj_raw(&format!("split {args}"), self.global_args.clone())?;
+        let cmd = JjEffect::jj_raw(&format!("split {args}"), self.global_args.clone())?;
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_split(
+    fn jj_split(
         &mut self,
         destination_type: SplitDestinationType,
         destination: SplitDestination,
@@ -2044,7 +1878,7 @@ impl Model {
             }
         };
 
-        let cmd = InteractiveJjCommand::jj_split(
+        let cmd = JjEffect::jj_split(
             change_id,
             destination_type,
             destination,
@@ -2054,34 +1888,32 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_split_custom(&mut self) -> Result<()> {
-        self.start_text_input("Split args", "", Self::apply_split_custom_from_input);
+    fn jj_split_custom(&mut self) -> Result<()> {
+        self.start_text_prompt("Split args", "", Self::apply_split_custom_from_input);
         Ok(())
     }
 
-    pub fn jj_status(&mut self) -> Result<()> {
-        let cmd = InteractiveJjCommand::jj_status(self.global_args.clone());
+    fn jj_status(&mut self) -> Result<()> {
+        let cmd = JjEffect::jj_status(self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_undo(&mut self) -> Result<()> {
+    fn jj_undo(&mut self) -> Result<()> {
         let cmd = JjCommand::jj_undo(self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_view(&mut self, mode: ViewMode) -> Result<()> {
+    fn jj_view(&mut self, mode: ViewMode) -> Result<()> {
         let cmd = match mode {
             ViewMode::Default => {
                 let Some(change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
                 };
                 match self.get_selected_file_path() {
-                    Some(file_path) => InteractiveJjCommand::jj_diff_file(
-                        change_id,
-                        file_path,
-                        self.global_args.clone(),
-                    ),
-                    None => InteractiveJjCommand::jj_show(change_id, self.global_args.clone()),
+                    Some(file_path) => {
+                        JjEffect::jj_diff_file(change_id, file_path, self.global_args.clone())
+                    }
+                    None => JjEffect::jj_show(change_id, self.global_args.clone()),
                 }
             }
             ViewMode::FromSelection => {
@@ -2089,12 +1921,7 @@ impl Model {
                     return self.invalid_selection();
                 };
                 let file = self.get_selected_file_path();
-                InteractiveJjCommand::jj_diff_from_to(
-                    from_change_id,
-                    "@",
-                    file,
-                    self.global_args.clone(),
-                )
+                JjEffect::jj_diff_from_to(from_change_id, "@", file, self.global_args.clone())
             }
             ViewMode::FromSelectionToDestination => {
                 let Some(from_change_id) = self.get_saved_change_id() else {
@@ -2104,7 +1931,7 @@ impl Model {
                     return self.invalid_selection();
                 };
                 let file = self.get_selected_file_path();
-                InteractiveJjCommand::jj_diff_from_to(
+                JjEffect::jj_diff_from_to(
                     from_change_id,
                     to_change_id,
                     file,
@@ -2116,7 +1943,7 @@ impl Model {
                     return self.invalid_selection();
                 };
                 let file = self.get_selected_file_path();
-                InteractiveJjCommand::jj_diff_from_to(
+                JjEffect::jj_diff_from_to(
                     "local_trunk()",
                     to_change_id,
                     file,
@@ -2128,12 +1955,7 @@ impl Model {
                     return self.invalid_selection();
                 };
                 let file = self.get_selected_file_path();
-                InteractiveJjCommand::jj_diff_from_to(
-                    "@",
-                    to_change_id,
-                    file,
-                    self.global_args.clone(),
-                )
+                JjEffect::jj_diff_from_to("@", to_change_id, file, self.global_args.clone())
             }
         };
         self.queue_jj_command(cmd)
@@ -2148,16 +1970,16 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_workspace_add_path_only(&mut self) -> Result<()> {
-        self.start_text_input("Workspace path", "", |model, path| {
+    fn jj_workspace_add_path_only(&mut self) -> Result<()> {
+        self.start_text_prompt("Workspace path", "", |model, path| {
             model.apply_workspace_add_from_input(path, None)
         });
         Ok(())
     }
 
-    pub fn jj_workspace_add_named(&mut self) -> Result<()> {
-        self.start_text_input("Workspace name", "", |model, name| {
-            model.start_text_input("Workspace path", "", move |model, path| {
+    fn jj_workspace_add_named(&mut self) -> Result<()> {
+        self.start_text_prompt("Workspace name", "", |model, name| {
+            model.start_text_prompt("Workspace path", "", move |model, path| {
                 model.apply_workspace_add_from_input(path, Some(name))
             });
             Ok(())
@@ -2173,18 +1995,18 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_workspace_forget_current(&mut self) -> Result<()> {
+    fn jj_workspace_forget_current(&mut self) -> Result<()> {
         let cmd = JjCommand::jj_workspace_forget(&[], self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_workspace_forget_fuzzy(&mut self) -> Result<()> {
+    fn jj_workspace_forget_fuzzy(&mut self) -> Result<()> {
         let workspaces = self.get_workspace_names()?;
         let candidates = workspaces
             .into_iter()
-            .map(FuzzyCandidate::from_display)
+            .map(Candidate::from_display)
             .collect();
-        self.start_fuzzy_input(
+        self.start_selection(
             "Workspace forget",
             candidates,
             Self::apply_workspace_forget_from_input,
@@ -2192,7 +2014,7 @@ impl Model {
         Ok(())
     }
 
-    pub fn jj_workspace_forget_at_selection(&mut self) -> Result<()> {
+    fn jj_workspace_forget_at_selection(&mut self) -> Result<()> {
         let workspaces = self.get_selected_workspaces();
         if workspaces.is_empty() {
             return self.invalid_selection();
@@ -2202,13 +2024,13 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_workspace_list(&mut self) -> Result<()> {
+    fn jj_workspace_list(&mut self) -> Result<()> {
         let workspaces = self.get_workspace_names()?;
         let candidates = workspaces
             .into_iter()
-            .map(FuzzyCandidate::from_display)
+            .map(Candidate::from_display)
             .collect();
-        self.start_fuzzy_input("Workspaces", candidates, |_, _| Ok(()));
+        self.start_selection("Workspaces", candidates, |_, _| Ok(()));
         Ok(())
     }
 
@@ -2220,17 +2042,17 @@ impl Model {
         self.queue_jj_command(cmd)
     }
 
-    pub fn jj_workspace_rename(&mut self) -> Result<()> {
+    fn jj_workspace_rename(&mut self) -> Result<()> {
         let current = self.get_current_workspace_name()?;
-        self.start_text_input(
+        self.start_text_prompt(
             "Rename current workspace to",
-            &current,
+            current,
             Self::apply_workspace_rename_from_input,
         );
         Ok(())
     }
 
-    pub fn jj_workspace_update_stale(&mut self) -> Result<()> {
+    fn jj_workspace_update_stale(&mut self) -> Result<()> {
         let cmd = JjCommand::jj_workspace_update_stale(self.global_args.clone());
         self.queue_jj_command(cmd)
     }
@@ -2240,61 +2062,52 @@ impl Model {
     }
 
     fn queue_jj_commands(&mut self, cmds: Vec<QueuedJjCommand>) -> Result<()> {
-        self.accumulated_command_output.clear();
+        self.command_output.clear();
         self.queued_jj_commands = cmds;
-        self.update_info_list_for_queue();
+        self.show_queue_progress();
         Ok(())
     }
 
-    fn update_info_list_for_queue(&mut self) {
-        let mut lines = self.accumulated_command_output.clone();
-        if let Some(cmd) = self.queued_jj_commands.first() {
-            lines.extend(cmd.to_lines());
-            lines.push(Line::raw("Running..."));
-        }
-        self.info_list = Some(Text::from(lines));
+    fn show_queue_progress(&mut self) {
+        self.set_info(Some(InfoState::Progress));
     }
 
-    pub fn handle_error(&mut self, err: anyhow::Error) -> Result<()> {
+    fn handle_error(&mut self, err: anyhow::Error) -> Result<()> {
         let stderr = stale_workspace_stderr(err)?;
-        if !self.accumulated_command_output.is_empty() {
-            self.accumulated_command_output.push(Line::raw(""));
-        }
-        self.accumulated_command_output
-            .extend(stderr.into_text()?.lines);
+        self.command_output
+            .push(CommandOutput::StaleWorkspace(stderr));
         self.queued_jj_commands.insert(
             0,
             JjCommand::jj_workspace_update_stale(self.global_args.clone()).into(),
         );
-        self.update_info_list_for_queue();
+        self.show_queue_progress();
         Ok(())
     }
 
     fn finish_command_queue(&mut self) {
-        let final_output = self.accumulated_command_output.clone();
+        let output = std::mem::take(&mut self.command_output);
         self.clear();
-        self.info_list = Some(Text::from(final_output));
+        self.set_info(Some(InfoState::Finished(output)));
     }
 
-    pub fn process_jj_command_queue(&mut self, terminal: &mut Terminal) -> Result<()> {
+    pub fn process_jj_command_queue(
+        &mut self,
+        run_effect: impl FnOnce(&JjEffect) -> Result<Output>,
+    ) -> Result<()> {
         if self.queued_jj_commands.is_empty() {
             return Ok(());
         }
 
         let cmd = self.queued_jj_commands.remove(0);
-        let result = cmd.run(terminal);
-
-        // Accumulate output from this command (with blank line separator)
-        if !self.accumulated_command_output.is_empty() {
-            self.accumulated_command_output.push(Line::raw(""));
-        }
-        self.accumulated_command_output.extend(cmd.to_lines());
+        let result = cmd.run(run_effect);
+        let record = |output| CommandOutput::Command {
+            args: cmd.args().to_vec(),
+            output,
+        };
 
         match result {
             Ok(output) => {
-                self.accumulated_command_output
-                    .extend(output.into_text()?.lines);
-
+                self.command_output.push(record(output));
                 if self.queued_jj_commands.is_empty() {
                     if cmd.sync()
                         && let Err(err) = self.sync()
@@ -2303,28 +2116,23 @@ impl Model {
                     }
                     self.finish_command_queue();
                 } else {
-                    // More commands to run, update info_list to show next command
-                    self.update_info_list_for_queue();
+                    self.show_queue_progress();
                 }
             }
-            Err(err) => match err {
-                JjCommandError::Other { err } => return Err(err),
-                JjCommandError::Failed { stderr } => {
-                    self.accumulated_command_output
-                        .extend(stderr.into_text()?.lines);
-                    self.finish_command_queue();
-                }
-                JjCommandError::StaleWorkspace { stderr } => {
-                    self.accumulated_command_output
-                        .extend(stderr.into_text()?.lines);
-                    self.queued_jj_commands.insert(0, cmd);
-                    self.queued_jj_commands.insert(
-                        0,
-                        JjCommand::jj_workspace_update_stale(self.global_args.clone()).into(),
-                    );
-                    self.update_info_list_for_queue();
-                }
-            },
+            Err(JjCommandError::Other { err }) => return Err(err),
+            Err(JjCommandError::Failed { stderr }) => {
+                self.command_output.push(record(stderr));
+                self.finish_command_queue();
+            }
+            Err(JjCommandError::StaleWorkspace { stderr }) => {
+                self.command_output.push(record(stderr));
+                self.queued_jj_commands.insert(0, cmd);
+                self.queued_jj_commands.insert(
+                    0,
+                    JjCommand::jj_workspace_update_stale(self.global_args.clone()).into(),
+                );
+                self.show_queue_progress();
+            }
         }
 
         Ok(())
@@ -2336,21 +2144,5 @@ fn stale_workspace_stderr(err: anyhow::Error) -> Result<String> {
         Ok(JjCommandError::StaleWorkspace { stderr }) => Ok(stderr),
         Ok(err) => Err(err.into()),
         Err(err) => Err(err),
-    }
-}
-
-fn format_repository_for_display(repository: &str) -> String {
-    let Ok(home_dir) = std::env::var("HOME") else {
-        return repository.to_string();
-    };
-
-    if repository == home_dir {
-        return "~".to_string();
-    }
-
-    let home_prefix = format!("{home_dir}/");
-    match repository.strip_prefix(&home_prefix) {
-        Some(relative_path) => format!("~/{relative_path}"),
-        None => repository.to_string(),
     }
 }

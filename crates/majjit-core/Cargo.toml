@@ -1,0 +1,17 @@
+[package]
+name = "majjit-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+anyhow.workspace = true
+indexmap.workspace = true
+regex = "1.13.2"
+shell-words = "1.1.1"
+
+[dev-dependencies]
+tempfile.workspace = true

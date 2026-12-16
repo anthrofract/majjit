@@ -9,6 +9,8 @@
 !README.md
 !flake.lock
 !flake.nix
+!crates/
+!crates/**
 !media/
 !media/**
 !src/

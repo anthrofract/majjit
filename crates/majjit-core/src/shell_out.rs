@@ -1,30 +1,48 @@
 use crate::log_tree::COMMIT_FIELD_MARKER;
-use crate::model::GlobalArgs;
-use crate::terminal::Terminal;
-use anyhow::{Result, anyhow};
-use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use anyhow::Result;
 use regex::Regex;
-use std::{env, io::Read, process::Command};
+use std::{
+    borrow::Cow,
+    env,
+    ffi::OsStr,
+    process::{Command, Output},
+    sync::{Arc, LazyLock},
+};
+
+// Capture SGR separately so errors can retain colors without terminal controls
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(\x1b\[[0-9;]*m)|\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_].*?(?:\x07|\x1b\\)|[ -/]*[0-~])",
+    )
+    .unwrap()
+});
+
+pub(crate) fn strip_ansi(text: &str) -> Cow<'_, str> {
+    ANSI.replace_all(text, "")
+}
 
 #[derive(Debug)]
-struct JjCommandSpec {
+pub struct JjCommandSpec {
     args: Vec<String>,
     global_args: GlobalArgs,
     return_output: ReturnOutput,
     sync: bool,
     color: bool,
+    use_caller_cwd: bool,
 }
 
 #[derive(Debug)]
-pub struct InteractiveJjCommand(JjCommandSpec);
+pub enum JjEffect {
+    View(JjCommandSpec),
+    Interactive(JjCommandSpec),
+}
 
 #[derive(Debug)]
 pub struct JjCommand(JjCommandSpec);
 
 #[derive(Debug)]
 pub enum QueuedJjCommand {
-    Interactive(InteractiveJjCommand),
+    Frontend(JjEffect),
     NonInteractive(JjCommand),
 }
 
@@ -35,10 +53,46 @@ enum ReturnOutput {
     Stderr,
 }
 
-#[derive(Debug)]
-struct JjCommandOutput {
-    stdout: String,
-    stderr: String,
+fn jj_command(repository: &str, config: Option<&OsStr>) -> Command {
+    let mut command = Command::new("jj");
+    if let Some(config) = config {
+        command.env("JJ_CONFIG", config);
+    }
+    #[cfg(test)]
+    crate::repository_tests::isolate(&mut command, repository.as_ref());
+    command.args(["--repository", repository]);
+    command
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GlobalArgs {
+    pub repository: String,
+    pub ignore_immutable: bool,
+    config: Option<Arc<OsStr>>,
+}
+
+impl GlobalArgs {
+    pub fn new(repository: String) -> Result<Self> {
+        // Keep relative JJ_CONFIG paths anchored to the caller when jj runs in the workspace
+        let config = if let Some(paths) = env::var_os("JJ_CONFIG") {
+            let cwd = env::current_dir()?;
+            let paths = env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty());
+            Some(Arc::from(env::join_paths(paths.map(|p| cwd.join(p)))?))
+        } else {
+            None
+        };
+        Ok(Self {
+            repository,
+            config,
+            ignore_immutable: false,
+        })
+    }
+
+    fn workspace_command(&self) -> Command {
+        let mut command = jj_command(&self.repository, self.config.as_deref());
+        command.current_dir(&self.repository);
+        command
+    }
 }
 
 impl JjCommandSpec {
@@ -49,26 +103,21 @@ impl JjCommandSpec {
             return_output,
             sync: true,
             color: true,
+            use_caller_cwd: false,
         }
     }
 
     fn new_skip_sync(args: &[&str], global_args: GlobalArgs, return_output: ReturnOutput) -> Self {
         Self {
-            args: args.iter().map(|a| a.to_string()).collect(),
-            global_args,
-            return_output,
             sync: false,
-            color: true,
+            ..Self::new(args, global_args, return_output)
         }
     }
 
     fn new_no_color(args: &[&str], global_args: GlobalArgs, return_output: ReturnOutput) -> Self {
         Self {
-            args: args.iter().map(|a| a.to_string()).collect(),
-            global_args,
-            return_output,
-            sync: false,
             color: false,
+            ..Self::new_skip_sync(args, global_args, return_output)
         }
     }
 
@@ -79,84 +128,44 @@ impl JjCommandSpec {
             return_output: ReturnOutput::Combined,
             sync: true,
             color: true,
+            use_caller_cwd: true,
         })
     }
 
-    fn to_lines(&self) -> Vec<Line<'static>> {
-        let line = Line::from(vec![
-            Span::styled("❯", Style::default().fg(Color::Yellow)),
-            Span::raw(" jj "),
-            Span::raw(self.args.join(" ")),
-        ]);
-        let blank_line = Line::raw("");
-        vec![line, blank_line]
-    }
-
-    fn output(&self, output: JjCommandOutput) -> String {
-        match self.return_output {
-            ReturnOutput::Combined => combine_output(output.stdout, output.stderr),
-            ReturnOutput::Stdout => output.stdout,
-            ReturnOutput::Stderr => output.stderr,
+    // Literal repository paths must not be interpreted as jj fileset expressions
+    fn file(mut self, path: Option<&str>) -> Self {
+        if let Some(path) = path {
+            static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["\\]"#).unwrap());
+            let path = QUOTE.replace_all(path, r"\$0");
+            self.args.push(format!(r#"root-file:"{path}""#));
         }
+        self
     }
 
-    fn run_noninteractive(&self) -> Result<JjCommandOutput, JjCommandError> {
-        let mut command = self.base_command();
-        command.args(&self.args);
-        let output = command.output().map_err(JjCommandError::new_other)?;
+    fn output(&self, output: Output) -> Result<String, JjCommandError> {
+        if !output.status.success() {
+            return Err(JjCommandError::new_failed(&output.stderr));
+        }
+        let decode = |bytes| {
+            String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        };
+        Ok(match self.return_output {
+            ReturnOutput::Combined => combine_output(decode(output.stdout), decode(output.stderr)),
+            ReturnOutput::Stdout => decode(output.stdout),
+            ReturnOutput::Stderr => decode(output.stderr),
+        })
+    }
 
-        let stderr = String::from_utf8_lossy(&output.stderr).into();
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).into();
-            Ok(JjCommandOutput { stdout, stderr })
+    pub fn command(&self, configs: &[&str]) -> Command {
+        let mut command = if self.use_caller_cwd {
+            jj_command(&self.global_args.repository, None)
         } else {
-            Err(JjCommandError::new_failed(stderr))
-        }
-    }
-
-    fn run_interactive(&self, terminal: &mut Terminal) -> Result<JjCommandOutput, JjCommandError> {
-        let mut command = self.base_command();
-        command.args(&self.args);
-        command.stderr(std::process::Stdio::piped());
-
-        let (status, stderr) = terminal
-            .with_suspended(|| {
-                let mut child = command.spawn().map_err(JjCommandError::new_other)?;
-                let mut stderr_handle = child
-                    .stderr
-                    .take()
-                    .ok_or_else(|| JjCommandError::new_other(anyhow!("No stderr handle")))?;
-                let mut buf = Vec::new();
-                stderr_handle
-                    .read_to_end(&mut buf)
-                    .map_err(JjCommandError::new_other)?;
-                let stderr = strip_non_style_ansi(&String::from_utf8_lossy(&buf));
-                let status = child.wait().map_err(JjCommandError::new_other)?;
-                Ok::<_, JjCommandError>((status, stderr))
-            })
-            .map_err(JjCommandError::new_other)??;
-
-        if status.success() {
-            Ok(JjCommandOutput {
-                stdout: "".to_string(),
-                stderr,
-            })
-        } else {
-            Err(JjCommandError::new_failed(stderr))
-        }
-    }
-
-    fn base_command(&self) -> Command {
-        let mut command = Command::new("jj");
+            self.global_args.workspace_command()
+        };
         let args = [
             "--color",
             if self.color { "always" } else { "never" },
-            "--config",
-            "ui.pager=:builtin",
-            "--config",
-            "ui.diff-editor=:builtin",
-            "--config",
-            "ui.streampager.interface=full-screen-clear-output",
             "--config",
             r#"revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())'"#,
             "--config",
@@ -187,29 +196,36 @@ impl JjCommandSpec {
                   )
                 )
             "#,
-            "--repository",
-            &self.global_args.repository,
         ];
         command.args(args);
 
         if self.global_args.ignore_immutable {
             command.arg("--ignore-immutable");
         }
-
+        for config in configs {
+            command.args(["--config", config]);
+        }
+        command.args(&self.args);
         command
     }
 }
 
 impl QueuedJjCommand {
-    pub fn run(&self, terminal: &mut Terminal) -> Result<String, JjCommandError> {
+    pub fn run(
+        &self,
+        run_effect: impl FnOnce(&JjEffect) -> Result<Output>,
+    ) -> Result<String, JjCommandError> {
         match self {
-            Self::Interactive(command) => command.run(terminal),
+            Self::Frontend(effect) => {
+                let output = run_effect(effect).map_err(JjCommandError::new_other)?;
+                effect.spec().output(output)
+            }
             Self::NonInteractive(command) => command.run(),
         }
     }
 
-    pub fn to_lines(&self) -> Vec<Line<'static>> {
-        self.spec().to_lines()
+    pub fn args(&self) -> &[String] {
+        &self.spec().args
     }
 
     pub fn sync(&self) -> bool {
@@ -218,15 +234,15 @@ impl QueuedJjCommand {
 
     fn spec(&self) -> &JjCommandSpec {
         match self {
-            Self::Interactive(command) => &command.0,
+            Self::Frontend(effect) => effect.spec(),
             Self::NonInteractive(command) => &command.0,
         }
     }
 }
 
-impl From<InteractiveJjCommand> for QueuedJjCommand {
-    fn from(command: InteractiveJjCommand) -> Self {
-        Self::Interactive(command)
+impl From<JjEffect> for QueuedJjCommand {
+    fn from(command: JjEffect) -> Self {
+        Self::Frontend(command)
     }
 }
 
@@ -236,73 +252,70 @@ impl From<JjCommand> for QueuedJjCommand {
     }
 }
 
-impl InteractiveJjCommand {
-    fn run(&self, terminal: &mut Terminal) -> Result<String, JjCommandError> {
-        Ok(self.0.output(self.0.run_interactive(terminal)?))
+impl JjEffect {
+    fn spec(&self) -> &JjCommandSpec {
+        match self {
+            Self::View(spec) | Self::Interactive(spec) => spec,
+        }
     }
 
-    pub fn jj_diff_file(change_id: &str, file: &str, global_args: GlobalArgs) -> Self {
-        let args = ["diff", "--revisions", change_id, file];
-        Self(JjCommandSpec::new_skip_sync(
-            &args,
-            global_args,
-            ReturnOutput::Stderr,
-        ))
+    pub(crate) fn jj_diff_file(change_id: &str, file: &str, global_args: GlobalArgs) -> Self {
+        let args = ["diff", "--revisions", change_id];
+        Self::View(
+            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Stderr).file(Some(file)),
+        )
     }
 
-    pub fn jj_diff_from_to(
+    pub(crate) fn jj_diff_from_to(
         from: &str,
         to: &str,
         file: Option<&str>,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec!["diff", "--from", from, "--to", to];
-        if let Some(file) = file {
-            args.push(file);
-        }
-        Self(JjCommandSpec::new_skip_sync(
-            &args,
-            global_args,
-            ReturnOutput::Stderr,
-        ))
+        let args = ["diff", "--from", from, "--to", to];
+        Self::View(
+            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Stderr).file(file),
+        )
     }
 
-    pub fn jj_describe(change_id: &str, global_args: GlobalArgs) -> Self {
+    pub(crate) fn jj_describe(change_id: &str, global_args: GlobalArgs) -> Self {
         let args = ["describe", change_id];
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        Self::Interactive(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_show(change_id: &str, global_args: GlobalArgs) -> Self {
+    pub(crate) fn jj_show(change_id: &str, global_args: GlobalArgs) -> Self {
         let args = ["show", change_id];
-        Self(JjCommandSpec::new_skip_sync(
+        Self::View(JjCommandSpec::new_skip_sync(
             &args,
             global_args,
             ReturnOutput::Stderr,
         ))
     }
 
-    pub fn jj_status(global_args: GlobalArgs) -> Self {
+    pub(crate) fn jj_status(global_args: GlobalArgs) -> Self {
         let args = ["status"];
-        Self(JjCommandSpec::new_skip_sync(
+        Self::View(JjCommandSpec::new_skip_sync(
             &args,
             global_args,
             ReturnOutput::Stderr,
         ))
     }
 
-    pub fn jj_commit(maybe_file_path: Option<&str>, global_args: GlobalArgs) -> Self {
-        let mut args = vec!["commit"];
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+    pub(crate) fn jj_commit(maybe_file_path: Option<&str>, global_args: GlobalArgs) -> Self {
+        let args = ["commit"];
+        Self::Interactive(
+            JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
+        )
     }
 
-    pub fn jj_raw(args: &str, global_args: GlobalArgs) -> Result<Self> {
-        Ok(Self(JjCommandSpec::new_raw(args, global_args)?))
+    pub(crate) fn jj_raw(args: &str, global_args: GlobalArgs) -> Result<Self> {
+        Ok(Self::Interactive(JjCommandSpec::new_raw(
+            args,
+            global_args,
+        )?))
     }
 
-    pub fn jj_split(
+    pub(crate) fn jj_split(
         change_id: &str,
         destination_type: Option<&str>,
         destination: Option<&str>,
@@ -317,79 +330,77 @@ impl InteractiveJjCommand {
             args.push(destination_type);
             args.push(destination);
         }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        Self::Interactive(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_resolve(
+    pub(crate) fn jj_resolve(
         change_id: &str,
         maybe_file_path: Option<&str>,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec!["resolve", "-r", change_id];
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let args = ["resolve", "-r", change_id];
+        Self::Interactive(
+            JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
+        )
     }
 
-    pub fn jj_squash(
+    pub(crate) fn jj_squash(
         change_id: &str,
         maybe_file_path: Option<&str>,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec!["squash", "--revision", change_id];
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let args = ["squash", "--revision", change_id];
+        Self::Interactive(
+            JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
+        )
     }
 
-    pub fn jj_squash_into(
+    pub(crate) fn jj_squash_into(
         from_change_id: &str,
         into_change_id: &str,
         maybe_file_path: Option<&str>,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec!["squash", "--from", from_change_id, "--into", into_change_id];
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let args = ["squash", "--from", from_change_id, "--into", into_change_id];
+        Self::Interactive(
+            JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
+        )
     }
 
-    pub fn jj_evolog(change_id: &str, patch: bool, global_args: GlobalArgs) -> Self {
+    pub(crate) fn jj_evolog(change_id: &str, patch: bool, global_args: GlobalArgs) -> Self {
         let mut args = vec!["evolog", "-r", change_id];
         if patch {
             args.push("--patch");
         }
-        Self(JjCommandSpec::new_skip_sync(
+        Self::View(JjCommandSpec::new_skip_sync(
             &args,
             global_args,
             ReturnOutput::Stderr,
         ))
     }
 
-    pub fn jj_interdiff(
+    pub(crate) fn jj_interdiff(
         from: &str,
         to: &str,
         maybe_file_path: Option<&str>,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec!["interdiff", "--from", from, "--to", to];
-        if let Some(path) = maybe_file_path {
-            args.push(path);
-        }
-        Self(JjCommandSpec::new_skip_sync(
-            &args,
-            global_args,
-            ReturnOutput::Stderr,
-        ))
+        let args = ["interdiff", "--from", from, "--to", to];
+        Self::View(
+            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Stderr)
+                .file(maybe_file_path),
+        )
     }
 }
 
 impl JjCommand {
     pub fn run(&self) -> Result<String, JjCommandError> {
-        Ok(self.0.output(self.0.run_noninteractive()?))
+        let output = self
+            .0
+            .command(&[])
+            .output()
+            .map_err(JjCommandError::new_other)?;
+        self.0.output(output)
     }
 
     pub fn jj_log(revset: &str, global_args: GlobalArgs) -> Self {
@@ -478,9 +489,8 @@ impl JjCommand {
             "--color-words",
             "--revisions",
             commit_id,
-            file,
         ];
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stdout))
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stdout).file(Some(file)))
     }
 
     pub fn jj_describe_with_message(
@@ -554,10 +564,7 @@ impl JjCommand {
             args.push("--into");
             args.push(into_change_id);
         }
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path))
     }
 
     pub fn jj_revert(
@@ -612,10 +619,7 @@ impl JjCommand {
     ) -> Self {
         let mut args = vec!["restore"];
         args.extend_from_slice(flags);
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path))
     }
 
     pub fn jj_squash(
@@ -623,11 +627,8 @@ impl JjCommand {
         maybe_file_path: Option<&str>,
         global_args: GlobalArgs,
     ) -> Self {
-        let mut args = vec!["squash", "--revision", change_id];
-        if let Some(file_path) = maybe_file_path {
-            args.push(file_path);
-        }
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let args = ["squash", "--revision", change_id];
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path))
     }
 
     pub fn jj_edit(change_id: &str, global_args: GlobalArgs) -> Self {
@@ -636,7 +637,7 @@ impl JjCommand {
     }
 
     pub fn jj_file_list(global_args: GlobalArgs) -> Self {
-        let args = ["file", "list"];
+        let args = ["file", "list", "--template", r#"path ++ "\0""#];
         Self(JjCommandSpec::new_no_color(
             &args,
             global_args,
@@ -651,23 +652,21 @@ impl JjCommand {
             "--ignore-working-copy",
             "--revision",
             commit_id,
-            file_path,
         ];
-        Self(JjCommandSpec::new_no_color(
-            &args,
-            global_args,
-            ReturnOutput::Stdout,
-        ))
+        Self(
+            JjCommandSpec::new_no_color(&args, global_args, ReturnOutput::Stdout)
+                .file(Some(file_path)),
+        )
     }
 
     pub fn jj_file_track(file_path: &str, global_args: GlobalArgs) -> Self {
-        let args = ["file", "track", file_path];
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let args = ["file", "track"];
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(Some(file_path)))
     }
 
     pub fn jj_file_untrack(file_path: &str, global_args: GlobalArgs) -> Self {
-        let args = ["file", "untrack", file_path];
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let args = ["file", "untrack"];
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(Some(file_path)))
     }
 
     pub fn jj_metaedit(
@@ -880,10 +879,10 @@ impl JjCommand {
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_config_get_revsets_log(repository: &str) -> Result<String, JjCommandError> {
-        let args = ["--repository", repository, "config", "get", "revsets.log"];
-        let output = Command::new("jj")
-            .args(args)
+    pub fn jj_config_get_revsets_log(global_args: &GlobalArgs) -> Result<String, JjCommandError> {
+        let output = global_args
+            .workspace_command()
+            .args(["config", "get", "revsets.log"])
             .output()
             .map_err(JjCommandError::new_other)?;
 
@@ -893,8 +892,7 @@ impl JjCommand {
                 .trim()
                 .to_string())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).into();
-            Err(JjCommandError::new_failed(stderr))
+            Err(JjCommandError::new_failed(&output.stderr))
         }
     }
 
@@ -939,7 +937,9 @@ impl JjCommand {
             args.push(n);
         }
         args.push(destination);
-        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        let mut spec = JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr);
+        spec.use_caller_cwd = true;
+        Self(spec)
     }
 
     pub fn jj_workspace_forget(names: &[&str], global_args: GlobalArgs) -> Self {
@@ -959,16 +959,8 @@ impl JjCommand {
     }
 
     pub fn jj_ensure_valid_repo(repository: &str) -> Result<String, JjCommandError> {
-        let args = [
-            "--repository",
-            repository,
-            "workspace",
-            "root",
-            "--color",
-            "always",
-        ];
-        let output = Command::new("jj")
-            .args(args)
+        let output = jj_command(repository, None)
+            .args(["workspace", "root", "--color", "always"])
             .output()
             .map_err(JjCommandError::new_other)?;
 
@@ -978,8 +970,7 @@ impl JjCommand {
                 .trim()
                 .to_string())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).into();
-            Err(JjCommandError::new_failed(stderr))
+            Err(JjCommandError::new_failed(&output.stderr))
         }
     }
 }
@@ -992,8 +983,11 @@ pub enum JjCommandError {
 }
 
 impl JjCommandError {
-    fn new_failed(stderr: String) -> Self {
-        let stderr = stderr.trim().to_string();
+    fn new_failed(stderr: &[u8]) -> Self {
+        let stderr = ANSI
+            .replace_all(&String::from_utf8_lossy(stderr), "$1")
+            .trim()
+            .to_owned();
         if is_stale_workspace_error(&stderr) {
             Self::StaleWorkspace { stderr }
         } else {
@@ -1020,8 +1014,7 @@ impl std::fmt::Display for JjCommandError {
 impl std::error::Error for JjCommandError {}
 
 fn is_stale_workspace_error(message: &str) -> bool {
-    let message = strip_ansi(message);
-    message.contains("Run `jj workspace update-stale` to ")
+    strip_ansi(message).contains("Run `jj workspace update-stale` to ")
 }
 
 fn combine_output(stdout: String, stderr: String) -> String {
@@ -1031,25 +1024,4 @@ fn combine_output(stdout: String, stderr: String) -> String {
         (true, false) => stderr,
         (false, false) => format!("{stdout}\n{stderr}"),
     }
-}
-
-pub fn open_file_in_editor(terminal: &mut Terminal, file_path: &str) -> Result<()> {
-    let editor = env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-    let status = terminal.with_suspended(|| Command::new(&editor).arg(file_path).status())??;
-    if !status.success() {
-        anyhow::bail!("'{editor}' exited with status {status} for '{file_path}'");
-    }
-    Ok(())
-}
-
-fn strip_non_style_ansi(str: &str) -> String {
-    let non_style_ansi_regex =
-        Regex::new(r"\x1b(\[[0-9;?]*[ -/]*([@-l]|[n-~])|\].*?(\x07|\x1b\\)|P.*?\x1b\\)").unwrap();
-    non_style_ansi_regex.replace_all(str, "").to_string()
-}
-
-fn strip_ansi(str: &str) -> String {
-    let ansi_regex =
-        Regex::new(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|\].*?(\x07|\x1b\\)|P.*?\x1b\\)").unwrap();
-    ansi_regex.replace_all(str, "").to_string()
 }

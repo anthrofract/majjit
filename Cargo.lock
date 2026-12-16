@@ -752,7 +752,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "majjit"
+name = "majjit-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "indexmap",
+ "regex",
+ "shell-words",
+ "tempfile",
+]
+
+[[package]]
+name = "majjit-tui"
 version = "0.1.0"
 dependencies = [
  "ansi-to-tui",
@@ -761,10 +772,9 @@ dependencies = [
  "crossterm",
  "fuzzy-matcher",
  "indexmap",
+ "majjit-core",
  "ratatui",
  "ratatui-textarea",
- "regex",
- "shell-words",
  "tempfile",
  "terminal-colorsaurus",
 ]
