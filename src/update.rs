@@ -397,7 +397,7 @@ fn poll_terminal_event(model: &mut Model) -> Result<Option<Message>> {
             Event::Key(key) if key.kind == event::KeyEventKind::Press => {
                 return Ok(handle_key(model, key));
             }
-            Event::Mouse(mouse) => {
+            Event::Mouse(mouse) if model.state == State::Running => {
                 return Ok(handle_mouse(mouse));
             }
             Event::Paste(text) => model.paste_text_input(&text),
