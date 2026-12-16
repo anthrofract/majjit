@@ -1,16 +1,33 @@
 use crate::{input::TextInput, tui::Tui, view::view};
-use anyhow::{Result, bail};
-use majjit_core::{Session, command::Command, fixture};
+use anyhow::{Context, Result, bail};
+use majjit_core::{Request, Session, Worker, WorkerEvent, command::Command, fixture};
 use ratatui::{Terminal, backend::TestBackend, style::Modifier};
-use std::process::{ExitStatus, Output};
+use std::{
+    process::{ExitStatus, Output},
+    time::Duration,
+};
 
-fn dispatch(session: &mut Session, command: Command) -> Result<()> {
-    session.dispatch(command, |_| bail!("unexpected file open"))
+fn next_event(worker: &mut Worker) -> Result<WorkerEvent> {
+    worker
+        .wait_timeout(Duration::from_secs(5))?
+        .context("worker timed out")
 }
 
-fn assert_screen(mut session: Session, expected: &[&str]) -> Result<Terminal<TestBackend>> {
+fn ready(worker: &mut Worker) -> Result<&mut Session> {
+    match next_event(worker)? {
+        WorkerEvent::Ready => worker.session_mut().context("missing idle session"),
+        _ => bail!("expected the worker to be ready"),
+    }
+}
+
+fn assert_screen(commands: &[Command], expected: &[&str]) -> Result<Terminal<TestBackend>> {
+    let mut worker = fixture()?;
+    for &command in commands {
+        ready(&mut worker)?;
+        worker.submit(Request::Dispatch(command))?;
+    }
     let mut terminal = Terminal::new(TestBackend::new(48, expected.len() as u16))?;
-    let mut tui = Tui::new(&mut session, None);
+    let mut tui = Tui::new(ready(&mut worker)?, None);
     terminal.draw(|frame| view(&mut tui, frame))?;
     let buffer = terminal.backend().buffer();
     let rows: Vec<_> = buffer
@@ -28,9 +45,14 @@ fn assert_screen(mut session: Session, expected: &[&str]) -> Result<Terminal<Tes
 
 #[test]
 fn queued_command_shows_running_then_its_output() -> Result<()> {
-    let mut session = fixture()?;
-    dispatch(&mut session, Command::Status)?;
-    let mut tui = Tui::new(&mut session, None);
+    let mut worker = fixture()?;
+    let mut tui = Tui::new(ready(&mut worker)?, None);
+    worker.submit(Request::Dispatch(Command::Status))?;
+
+    let WorkerEvent::Progress { finished, running } = next_event(&mut worker)? else {
+        bail!("expected progress before running jj");
+    };
+    tui.show_progress(&finished, &running);
     let mut terminal = Terminal::new(TestBackend::new(48, 12))?;
     for status in ["⠋", "⠙"] {
         terminal.draw(|frame| view(&mut tui, frame))?;
@@ -46,14 +68,15 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
         assert_eq!(row.trim_end(), status);
     }
 
-    session.process_jj_command_queue(|_| {
-        Ok(Some(Output {
-            status: ExitStatus::default(),
-            stdout: Vec::new(),
-            stderr: b"\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".to_vec(),
-        }))
-    })?;
-    tui.sync(&mut session, false);
+    let WorkerEvent::RunJj(_, reply) = next_event(&mut worker)? else {
+        bail!("expected jj to run");
+    };
+    reply.send(Ok(Output {
+        status: ExitStatus::default(),
+        stdout: Vec::new(),
+        stderr: b"\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".to_vec(),
+    }))?;
+    tui.sync(ready(&mut worker)?, false);
     assert!(!tui.running);
     let info = tui.info_list().unwrap();
     assert_eq!(info.to_string(), "❯ jj status\n\nWorkspace is clean");
@@ -68,23 +91,23 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
 
 #[test]
 fn filtered_target_selects_the_matching_change_not_the_filtered_row() -> Result<()> {
-    let mut model = fixture()?;
-    dispatch(&mut model, Command::SelectInRevset)?;
-    let prompt = model.prompt().unwrap();
-    let mut input = TextInput::new(prompt);
+    let mut worker = fixture()?;
+    ready(&mut worker)?;
+    worker.submit(Request::Dispatch(Command::SelectInRevset))?;
+    let mut input = TextInput::new(ready(&mut worker)?.prompt().unwrap());
     input.paste("00000000");
-    model.submit_prompt(input.answer())?;
-    assert_eq!(model.get_selected_change_id(), Some("zzzzzzzz"));
+    worker.submit(Request::SubmitPrompt(input.answer()))?;
+    assert_eq!(
+        ready(&mut worker)?.get_selected_change_id(),
+        Some("zzzzzzzz")
+    );
     Ok(())
 }
 
 #[test]
 fn expanded_diff_with_saved_change_and_selected_file() -> Result<()> {
-    let mut model = fixture()?;
-    dispatch(&mut model, Command::SaveSelection)?;
-    dispatch(&mut model, Command::MoveIn)?;
     let terminal = assert_screen(
-        model,
+        &[Command::SaveSelection, Command::MoveIn],
         &[
             "repository: demo  revset: @ | root()",
             "",
@@ -118,11 +141,8 @@ fn expanded_diff_with_saved_change_and_selected_file() -> Result<()> {
 
 #[test]
 fn folded_change_with_prefilled_description_prompt() -> Result<()> {
-    let mut model = fixture()?;
-    dispatch(&mut model, Command::ToggleLogListFold)?;
-    dispatch(&mut model, Command::DescribeInline)?;
     assert_screen(
-        model,
+        &[Command::ToggleLogListFold, Command::DescribeInline],
         &[
             "repository: demo  revset: @ | root()",
             "",

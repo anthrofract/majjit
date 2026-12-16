@@ -115,7 +115,7 @@ impl LogRenderer {
                 );
                 vec![line.build()]
             }
-            NodeContent::Line(text) => {
+            NodeContent::Line { text, .. } => {
                 let text = ansi(text);
                 let text = text.as_str();
                 // Only the first run of surplus line number padding is removed,

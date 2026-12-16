@@ -43,7 +43,11 @@ impl Terminal {
         terminal_colorsaurus::color_palette(QueryOptions::default()).ok()
     }
 
-    pub fn wait(&mut self, worker: &mut Worker, mut tui: Option<&mut Tui>) -> Result<Box<Session>> {
+    pub fn wait<'a>(
+        &mut self,
+        worker: &'a mut Worker,
+        mut tui: Option<&mut Tui>,
+    ) -> Result<&'a mut Session> {
         loop {
             let event = worker.wait_timeout(Duration::from_millis(80))?;
             // Input typed while waiting, or meant for an editor or pager, is discarded
@@ -52,7 +56,15 @@ impl Terminal {
                 redraw |= matches!(event::read()?, event::Event::Resize(..));
             }
             match event {
-                Some(WorkerEvent::Ready(session)) => return Ok(session),
+                Some(WorkerEvent::Ready) => {
+                    return Ok(worker.session_mut().expect("ready worker has a session"));
+                }
+                Some(WorkerEvent::Progress { finished, running }) => {
+                    if let Some(tui) = &mut tui {
+                        tui.show_progress(&finished, &running);
+                        redraw = true;
+                    }
+                }
                 Some(WorkerEvent::OpenFile(file, reply)) => {
                     reply.send(self.with_suspended(|| Self::open_file(file))?)?;
                     redraw = true;

@@ -23,19 +23,22 @@ fn first_visible(session: &Session, predicate: impl Fn(&NodeId) -> bool) -> Node
         .unwrap()
 }
 
-/// Finished commands with their output text, and the running command
-fn command_feedback(session: &Session) -> (Vec<(String, &str)>, Option<String>) {
-    let Some(Info::Commands { finished, running }) = session.info() else {
+fn queued_command(session: &Session) -> String {
+    assert_eq!(session.queued_jj_commands.len(), 1);
+    session.queued_jj_commands[0].args().join(" ")
+}
+
+fn command_feedback(session: &Session) -> Vec<(String, &str)> {
+    let Some(Info::Commands(finished)) = session.info() else {
         panic!("Expected command feedback");
     };
-    let finished = finished
+    finished
         .iter()
-        .map(|entry| match entry {
+        .map(|entry| match entry.as_ref() {
             CommandOutput::Command { args, output } => (args.join(" "), output.as_str()),
             CommandOutput::StaleWorkspace(_) => panic!("Unexpected stale workspace"),
         })
-        .collect();
-    (finished, running.map(|args| args.join(" ")))
+        .collect()
 }
 
 #[test]
@@ -52,9 +55,13 @@ fn folding_a_saved_file_does_not_move_its_highlight_to_the_next_row() -> Result<
         .filter(|node| node.id.is_saved(session.saved()))
         .map(|node| node.id)
         .collect();
-    assert_eq!(highlighted, [commit]);
+    assert_eq!(highlighted, std::slice::from_ref(&commit));
     assert_eq!(session.get_saved_file_path(), Some("src/new.rs"));
 
+    session.take_changes();
+    assert!(!session.select(file.clone()));
+    assert_eq!(session.selected(), Some(&commit));
+    assert!(!session.take_changes().selection_changed);
     session.move_in()?;
     assert_eq!(session.selected(), Some(&file));
     assert!(file.is_saved(session.saved()));
@@ -86,16 +93,13 @@ fn named_workspace_keeps_the_first_answer_while_asking_for_the_path() -> Result<
     model.jj_workspace_add_named()?;
     model.submit_prompt(Some(Answer::Text("  feature  ".into())))?;
     assert_eq!(model.prompt().unwrap().title, "Workspace path");
-    assert!(!model.has_queued_jj_commands());
+    assert!(model.queued_jj_commands.is_empty());
 
     model.submit_prompt(Some(Answer::Text("../work".into())))?;
     assert!(model.prompt().is_none());
     assert_eq!(
-        command_feedback(&model),
-        (
-            vec![],
-            Some("workspace add --name feature ../work".to_string())
-        )
+        queued_command(&model),
+        "workspace add --name feature ../work"
     );
     Ok(())
 }
@@ -108,33 +112,41 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
         JjEffect::jj_status(model.global_args.clone()).into(),
     ])?;
 
-    model.process_jj_command_queue(|effect| {
-        assert!(matches!(effect.as_ref(), JjEffect::Interactive(_)));
-        Ok(Some(Output {
-            status: ExitStatus::default(),
-            stdout: Vec::new(),
-            stderr: b"\x1b[1mUpdated description\x1b[0m\n".to_vec(),
-        }))
-    })?;
-    let describe = (
-        "describe qpzmwktr".to_string(),
-        "\x1b[1mUpdated description\x1b[0m\n",
+    let mut progress = Vec::new();
+    let description = "\x1b[1mUpdated description\x1b[0m\n";
+    let status = "Workspace is clean\n";
+    model.process_jj_command_queue(
+        |finished, args| {
+            if let Some(first) = finished.first() {
+                assert!(matches!(first.as_ref(),
+                    CommandOutput::Command { output, .. } if output == description));
+            }
+            progress.push((finished.len(), args.join(" ")));
+            Ok(())
+        },
+        |effect| {
+            let output = match effect.as_ref() {
+                JjEffect::Interactive(_) => description,
+                JjEffect::View(_) => status,
+            };
+            Ok(Some(Output {
+                status: ExitStatus::default(),
+                stdout: Vec::new(),
+                stderr: output.as_bytes().to_vec(),
+            }))
+        },
+    )?;
+    assert_eq!(
+        progress,
+        [(0, "describe qpzmwktr".into()), (1, "status".into())]
     );
     assert_eq!(
         command_feedback(&model),
-        (vec![describe.clone()], Some("status".to_string()))
+        [
+            ("describe qpzmwktr".into(), description),
+            ("status".into(), status)
+        ]
     );
-
-    model.process_jj_command_queue(|effect| {
-        assert!(matches!(effect.as_ref(), JjEffect::View(_)));
-        Ok(Some(Output {
-            status: ExitStatus::default(),
-            stdout: Vec::new(),
-            stderr: b"Workspace is clean\n".to_vec(),
-        }))
-    })?;
-    let status = ("status".to_string(), "Workspace is clean\n");
-    assert_eq!(command_feedback(&model), (vec![describe, status], None));
     Ok(())
 }
 
@@ -154,11 +166,8 @@ fn a_saved_file_is_squashed_into_another_revision_after_folding() -> Result<()> 
         },
     )?;
     assert_eq!(
-        command_feedback(&session),
-        (
-            vec![],
-            Some(r#"squash --from qpzmwktr --into zzzzzzzz root-file:"src/new.rs""#.to_string())
-        )
+        queued_command(&session),
+        r#"squash --from qpzmwktr --into zzzzzzzz root-file:"src/new.rs""#
     );
 
     session.clear();
@@ -170,9 +179,9 @@ fn a_saved_file_is_squashed_into_another_revision_after_folding() -> Result<()> 
     )?;
     assert!(matches!(
         session.info(),
-        Some(Info::Message("Invalid selection"))
+        Some(Info::Message(message)) if message == "Invalid selection"
     ));
-    assert!(!session.has_queued_jj_commands());
+    assert!(session.queued_jj_commands.is_empty());
     Ok(())
 }
 
@@ -184,8 +193,27 @@ fn cancelling_the_second_workspace_prompt_queues_nothing() -> Result<()> {
     session.submit_prompt(None)?;
 
     assert!(session.prompt().is_none());
-    assert!(matches!(session.info(), Some(Info::Message("Cancelled"))));
-    assert!(!session.has_queued_jj_commands());
+    assert!(matches!(session.info(), Some(Info::Message(message)) if message == "Cancelled"));
+    assert!(session.queued_jj_commands.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancelling_an_effect_skips_the_rest_of_the_queue() -> Result<()> {
+    let mut model = fixture()?;
+    model.queue_jj_commands(vec![
+        JjEffect::jj_describe("qpzmwktr", model.global_args.clone()).into(),
+        JjEffect::jj_status(model.global_args.clone()).into(),
+    ])?;
+    model.process_jj_command_queue(
+        |_, args| {
+            assert_eq!(args, ["describe", "qpzmwktr"]);
+            Ok(())
+        },
+        |_| Ok(None),
+    )?;
+    assert!(matches!(model.info(), Some(Info::Message(message)) if message == "Cancelled"));
+    assert!(model.queued_jj_commands.is_empty());
     Ok(())
 }
 
@@ -200,25 +228,25 @@ fn a_failed_command_drops_the_rest_of_the_queue_and_shows_its_error() -> Result<
         JjEffect::jj_describe("qpzmwktr", model.global_args.clone()).into(),
         JjEffect::jj_status(model.global_args.clone()).into(),
     ])?;
-    model.process_jj_command_queue(|_| {
-        Ok(Some(Output {
-            status: ExitStatus::from_raw(1 << 8),
-            stdout: Vec::new(),
-            stderr: b"Error: Commit abc12345 is immutable\n".to_vec(),
-        }))
-    })?;
+    model.process_jj_command_queue(
+        |_, _| Ok(()),
+        |_| {
+            Ok(Some(Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"Error: Commit abc12345 is immutable\n".to_vec(),
+            }))
+        },
+    )?;
 
     assert_eq!(
         command_feedback(&model),
-        (
-            vec![(
-                "describe qpzmwktr".to_string(),
-                "Error: Commit abc12345 is immutable"
-            )],
-            None
-        )
+        [(
+            "describe qpzmwktr".into(),
+            "Error: Commit abc12345 is immutable"
+        )]
     );
-    assert!(!model.has_queued_jj_commands());
+    assert!(model.queued_jj_commands.is_empty());
     Ok(())
 }
 
@@ -229,7 +257,7 @@ fn a_diff_line_in_the_working_copy_acts_on_its_file() -> Result<()> {
     session.select(line);
 
     session.dispatch(Command::Open, |_| Ok(None))?;
-    assert!(matches!(session.info(), Some(Info::Message("Cancelled"))));
+    assert!(matches!(session.info(), Some(Info::Message(message)) if message == "Cancelled"));
 
     let mut opened = None;
     session.dispatch(Command::Open, |file| {
@@ -242,14 +270,11 @@ fn a_diff_line_in_the_working_copy_acts_on_its_file() -> Result<()> {
     assert_eq!(opened, Some(Path::new("demo").join("src/new.rs")));
     assert!(matches!(
         session.info(),
-        Some(Info::Message("Opened src/new.rs"))
+        Some(Info::Message(message)) if message == "Opened src/new.rs"
     ));
 
     dispatch(&mut session, Command::Commit)?;
-    assert_eq!(
-        command_feedback(&session),
-        (vec![], Some(r#"commit root-file:"src/new.rs""#.to_string()))
-    );
+    assert_eq!(queued_command(&session), r#"commit root-file:"src/new.rs""#);
     Ok(())
 }
 
@@ -269,10 +294,7 @@ fn a_prompt_acts_on_the_revision_selected_when_it_opened() -> Result<()> {
         session.select(root);
 
         session.submit_prompt(Some(Answer::Text(answer.into())))?;
-        assert_eq!(
-            command_feedback(&session),
-            (vec![], Some(expected.to_string()))
-        );
+        assert_eq!(queued_command(&session), expected);
     }
     Ok(())
 }

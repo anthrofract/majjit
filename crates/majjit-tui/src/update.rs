@@ -32,9 +32,6 @@ pub fn update(
     session: &mut Session,
     operations: &OperationMonitor,
 ) -> Result<Option<Request>> {
-    if session.has_queued_jj_commands() {
-        return Ok(Some(Request::ProcessQueue));
-    }
     if operations.take_change()? {
         return Ok(Some(Request::Dispatch(Command::Refresh)));
     }
@@ -175,8 +172,9 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Re
                 // The first click may have scrolled the selection away from this position
                 return Some(Request::Dispatch(Command::ToggleLogListFold));
             }
-            if let Some(node) = tui.log_list_state.node_at_position(position) {
-                session.select(node.clone());
+            if let Some(node) = tui.log_list_state.node_at_position(position)
+                && session.select(node.clone())
+            {
                 tui.last_left_click = Some((position, now));
             }
         }
@@ -184,8 +182,8 @@ fn handle_event(tui: &mut Tui, session: &mut Session, event: Event) -> Option<Re
             if let Some(node) = tui
                 .log_list_state
                 .node_at_position(Position::new(column, row))
+                && session.select(node.clone())
             {
-                session.select(node.clone());
                 return Some(Request::Dispatch(Command::ToggleLogListFold));
             }
         }

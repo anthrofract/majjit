@@ -48,13 +48,13 @@ fn run() -> Result<()> {
     let mut worker = Worker::start(args.repository, args.revisions)?;
     let mut session = terminal.wait(&mut worker, None)?;
     let operations = OperationMonitor::start(session.repository())?;
-    let mut tui = Tui::new(&mut session, terminal.query_color_palette().as_ref());
+    let mut tui = Tui::new(session, terminal.query_color_palette().as_ref());
     while !tui.quit {
         terminal.draw(&mut tui)?;
-        if let Some(request) = update(&mut tui, &mut session, &operations)? {
-            worker.submit(session, request)?;
+        if let Some(request) = update(&mut tui, session, &operations)? {
+            worker.submit(request)?;
             session = terminal.wait(&mut worker, Some(&mut tui))?;
-            tui.sync(&mut session, false);
+            tui.sync(session, false);
         }
     }
     Ok(())

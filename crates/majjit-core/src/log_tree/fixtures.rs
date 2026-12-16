@@ -29,6 +29,10 @@ const DIFF: &str = concat!(
 );
 
 pub(crate) fn expanded_log() -> Result<JjLog> {
+    expanded_log_with(DIFF)
+}
+
+fn expanded_log_with(diff: &str) -> Result<JjLog> {
     let mut log_tree = CommitOrText::parse(LOG, "@ | root()")?;
     let CommitOrText::Commit(commit) = &mut log_tree[0] else {
         bail!("Expected working copy");
@@ -37,7 +41,7 @@ pub(crate) fn expanded_log() -> Result<JjLog> {
     commit.loaded = true;
     commit.unfolded = true;
     let file = &mut commit.file_diffs[0];
-    file.diff_hunks = DiffHunk::parse(DIFF)?;
+    file.diff_hunks = DiffHunk::parse(diff)?;
     file.loaded = true;
     file.unfolded = true;
     Ok(JjLog { log_tree })
@@ -100,12 +104,79 @@ fn rename_uses_the_destination_path_and_both_files_count_toward_totals() -> Resu
 }
 
 #[test]
-fn context_gap_separates_a_replacement_from_a_pure_insertion() -> Result<()> {
-    let hunks = DiffHunk::parse(DIFF)?;
-    let ranges: Vec<_> = hunks
-        .iter()
-        .map(|h| (h.old_start, h.old_end, h.new_start, h.new_end))
-        .collect();
-    assert_eq!(ranges, [(10, 11, 10, 11), (0, 0, 30, 30)]);
+fn diff_lines_keep_their_text_and_number_each_side_independently() -> Result<()> {
+    let cases = [
+        (
+            concat!(
+                "\x1b[31m   9\x1b[0m \x1b[32m   9\x1b[0m: context\n",
+                "  10   10: \x1b[31mold\x1b[32mnew\x1b[0m\n",
+                "\x1b[31m  11\x1b[0m     : gone\n",
+                "     \x1b[32m  11\x1b[0m: added\n",
+                "    ...    fn helper(x: u32) {\n",
+                "9999 10000: }\n10000     : ",
+            ),
+            vec![(9, 10000, 9, 10000)],
+            vec![
+                (Some(9), Some(9)),
+                (Some(10), Some(10)),
+                (Some(11), None),
+                (None, Some(11)),
+                (None, None),
+                (Some(9999), Some(10000)),
+                (Some(10000), None),
+            ],
+        ),
+        (
+            DIFF.split_once('\n').unwrap().1,
+            vec![(10, 11, 10, 11), (0, 0, 30, 30)],
+            vec![(Some(10), Some(10)), (Some(11), Some(11)), (None, Some(30))],
+        ),
+        (
+            "        1: hello\n        2: ",
+            vec![(0, 0, 1, 2)],
+            vec![(None, Some(1)), (None, Some(2))],
+        ),
+        (
+            "   1     : bye\n   2     : ",
+            vec![(1, 2, 0, 0)],
+            vec![(Some(1), None), (Some(2), None)],
+        ),
+        (
+            "    \x1b[33m(empty)\x1b[0m",
+            vec![(0, 0, 0, 0)],
+            vec![(None, None)],
+        ),
+        (
+            "    \x1b[33m(binary)\x1b[0m",
+            vec![(0, 0, 0, 0)],
+            vec![(None, None)],
+        ),
+    ];
+    for (body, hunks, numbers) in cases {
+        let log = expanded_log_with(&format!("Modified regular file src/new.rs:\n{body}"))?;
+        let mut ranges = Vec::new();
+        let mut lines = Vec::new();
+        for node in log.visible_nodes() {
+            match node.content {
+                NodeContent::Hunk {
+                    old_start,
+                    old_end,
+                    new_start,
+                    new_end,
+                } => {
+                    ranges.push((old_start, old_end, new_start, new_end));
+                }
+                NodeContent::Line {
+                    text,
+                    old_line,
+                    new_line,
+                } => lines.push((text, (old_line, new_line))),
+                _ => {}
+            }
+        }
+        assert_eq!(ranges, hunks, "{body}");
+        let source = body.trim_end().lines().filter(|line| line.trim() != "...");
+        assert_eq!(lines, source.zip(numbers).collect::<Vec<_>>(), "{body}");
+    }
     Ok(())
 }

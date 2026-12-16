@@ -14,6 +14,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     process::Output,
     sync::Arc,
@@ -33,14 +34,11 @@ pub struct Changes {
     pub info_changed: bool,
 }
 
-/// Feedback for the info area
-pub enum Info<'a> {
-    Message(&'a str),
-    Error(&'a str),
-    Commands {
-        finished: &'a [CommandOutput],
-        running: Option<&'a [String]>,
-    },
+/// Feedback retained after a request finishes
+pub enum Info {
+    Message(String),
+    Error(String),
+    Commands(Vec<Arc<CommandOutput>>),
 }
 
 /// Output recorded while working through the jj command queue, including ANSI styling
@@ -51,14 +49,6 @@ pub enum CommandOutput {
     },
     /// A stale workspace reported outside a queued command, recovered by `update-stale`
     StaleWorkspace(String),
-}
-
-enum InfoState {
-    Message(String),
-    Error(String),
-    /// Output so far plus the next queued command
-    Progress,
-    Finished(Vec<CommandOutput>),
 }
 
 struct PendingPrompt {
@@ -84,18 +74,18 @@ pub struct Session {
     revset: String,
     changes: Changes,
     pub command_tree: CommandTree,
-    queued_jj_commands: Vec<QueuedJjCommand>,
-    command_output: Vec<CommandOutput>,
+    queued_jj_commands: VecDeque<QueuedJjCommand>,
+    command_output: Vec<Arc<CommandOutput>>,
     saved: Option<NodeId>,
     jj_log: JjLog,
     operation_id: Option<String>,
     selected: Option<NodeId>,
-    info: Option<InfoState>,
+    info: Option<Info>,
     pending_prompt: Option<PendingPrompt>,
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
-pub fn fixture() -> Result<Session> {
+pub(crate) fn fixture() -> Result<Session> {
     let log = crate::log_tree::fixtures::expanded_log()?;
     let mut session = Session::with_log("demo".into(), "@ | root()".into(), log)?;
     session.reset_selection(None);
@@ -103,7 +93,7 @@ pub fn fixture() -> Result<Session> {
 }
 
 impl Session {
-    pub fn new(repository: &str, revset: String) -> Result<Self> {
+    pub(crate) fn new(repository: &str, revset: String) -> Result<Self> {
         let repository = JjCommand::jj_ensure_valid_repo(repository)?;
         let mut session = Self::with_log(repository, revset, JjLog::default())?;
         session.sync().or_else(|err| session.handle_error(err))?;
@@ -114,7 +104,7 @@ impl Session {
         Ok(Self {
             changes: Changes::default(),
             command_tree: CommandTree::new(),
-            queued_jj_commands: Vec::new(),
+            queued_jj_commands: VecDeque::new(),
             command_output: Vec::new(),
             saved: None,
             jj_log,
@@ -143,43 +133,36 @@ impl Session {
         self.jj_log.visible_nodes()
     }
 
-    pub fn info(&self) -> Option<Info<'_>> {
-        Some(match self.info.as_ref()? {
-            InfoState::Message(message) => Info::Message(message),
-            InfoState::Error(error) => Info::Error(error),
-            InfoState::Progress => Info::Commands {
-                finished: &self.command_output,
-                running: self.queued_jj_commands.first().map(QueuedJjCommand::args),
-            },
-            InfoState::Finished(output) => Info::Commands {
-                finished: output,
-                running: None,
-            },
-        })
+    pub fn info(&self) -> Option<&Info> {
+        self.info.as_ref()
     }
 
     pub fn dismiss_info(&mut self) {
         self.set_info(None);
     }
 
-    fn set_info(&mut self, info: Option<InfoState>) {
+    fn set_info(&mut self, info: Option<Info>) {
         self.info = info;
         self.changes.info_changed = true;
     }
 
     fn show_message(&mut self, message: impl Into<String>) {
-        self.set_info(Some(InfoState::Message(message.into())));
+        self.set_info(Some(Info::Message(message.into())));
     }
 
     pub fn selected(&self) -> Option<&NodeId> {
         self.selected.as_ref()
     }
 
-    pub fn select(&mut self, id: NodeId) {
-        if self.jj_log.is_visible(&id) {
-            self.selected = Some(id);
-            self.changes.selection_changed = true;
+    /// Returns false without changing the selection if the node is no longer visible.
+    /// Only dispatch a command targeting this node if selection succeeded.
+    pub fn select(&mut self, id: NodeId) -> bool {
+        if !self.jj_log.is_visible(&id) {
+            return false;
         }
+        self.selected = Some(id);
+        self.changes.selection_changed = true;
+        true
     }
 
     pub fn take_changes(&mut self) -> Changes {
@@ -187,7 +170,7 @@ impl Session {
     }
 
     /// Return `Ok(None)` from `open` if the frontend cancels opening the file
-    pub fn dispatch(
+    pub(crate) fn dispatch(
         &mut self,
         command: Command,
         open: impl FnOnce(FileToOpen) -> Result<Option<()>>,
@@ -363,10 +346,6 @@ impl Session {
         self.clear();
         let selected_change_id = self.get_selected_change_id().map(String::from);
         self.load_log(operation_id, selected_change_id.as_deref())
-    }
-
-    pub fn has_queued_jj_commands(&self) -> bool {
-        !self.queued_jj_commands.is_empty()
     }
 
     fn toggle_ignore_immutable(&mut self) {
@@ -701,7 +680,7 @@ impl Session {
     }
 
     pub(crate) fn display_error_lines(&mut self, err: &anyhow::Error) {
-        self.set_info(Some(InfoState::Error(err.to_string())));
+        self.set_info(Some(Info::Error(err.to_string())));
     }
 
     pub fn prompt(&self) -> Option<&Prompt> {
@@ -757,7 +736,7 @@ impl Session {
         );
     }
 
-    pub fn submit_prompt(&mut self, answer: Option<Answer>) -> Result<()> {
+    pub(crate) fn submit_prompt(&mut self, answer: Option<Answer>) -> Result<()> {
         let Some(pending) = self.pending_prompt.take() else {
             return Ok(());
         };
@@ -867,7 +846,9 @@ impl Session {
     }
 
     fn apply_select_in_revset_from_input(&mut self, commit_id: String) -> Result<()> {
-        self.select(NodeId::commit(commit_id.into()));
+        if !self.select(NodeId::commit(commit_id.into())) {
+            return self.invalid_selection();
+        }
         Ok(())
     }
 
@@ -2074,84 +2055,69 @@ impl Session {
     }
 
     fn queue_jj_commands(&mut self, cmds: Vec<QueuedJjCommand>) -> Result<()> {
-        self.command_output.clear();
-        self.queued_jj_commands = cmds;
-        self.show_queue_progress();
+        self.queued_jj_commands = cmds.into();
         Ok(())
-    }
-
-    fn show_queue_progress(&mut self) {
-        self.set_info(Some(InfoState::Progress));
     }
 
     fn handle_error(&mut self, err: anyhow::Error) -> Result<()> {
         let stderr = stale_workspace_stderr(err)?;
         self.command_output
-            .push(CommandOutput::StaleWorkspace(stderr));
-        self.queued_jj_commands.insert(
-            0,
-            JjCommand::jj_workspace_update_stale(self.global_args.clone()).into(),
-        );
-        self.show_queue_progress();
+            .push(Arc::new(CommandOutput::StaleWorkspace(stderr)));
+        self.update_stale_first();
         Ok(())
     }
 
-    fn finish_command_queue(&mut self) {
-        let output = std::mem::take(&mut self.command_output);
-        self.clear();
-        self.set_info(Some(InfoState::Finished(output)));
+    fn update_stale_first(&mut self) {
+        self.queued_jj_commands
+            .push_front(JjCommand::jj_workspace_update_stale(self.global_args.clone()).into());
     }
 
-    /// Run one queue step. `Ok(None)` from the frontend cancels the remaining queue.
-    pub fn process_jj_command_queue(
+    /// Drain the queue, reporting progress before each command and retry
+    pub(crate) fn process_jj_command_queue(
         &mut self,
-        run_effect: impl FnOnce(Arc<JjEffect>) -> Result<Option<Output>>,
+        mut progress: impl FnMut(&[Arc<CommandOutput>], &[String]) -> Result<()>,
+        mut run_effect: impl FnMut(Arc<JjEffect>) -> Result<Option<Output>>,
     ) -> Result<()> {
         if self.queued_jj_commands.is_empty() {
             return Ok(());
         }
-
-        let cmd = self.queued_jj_commands.remove(0);
-        let result = cmd.run(run_effect);
-        let record = |output| CommandOutput::Command {
-            args: cmd.args().to_vec(),
-            output,
-        };
-
-        match result {
-            Ok(None) => {
-                self.clear();
-                return self.cancelled();
-            }
-            Ok(Some(output)) => {
-                self.command_output.push(record(output));
-                if self.queued_jj_commands.is_empty() {
-                    if cmd.sync()
+        while let Some(cmd) = self.queued_jj_commands.pop_front() {
+            progress(&self.command_output, cmd.args())?;
+            let record = |output| {
+                Arc::new(CommandOutput::Command {
+                    args: cmd.args().to_vec(),
+                    output,
+                })
+            };
+            match cmd.run(&mut run_effect) {
+                Ok(None) => {
+                    self.clear();
+                    return self.cancelled();
+                }
+                Ok(Some(output)) => {
+                    self.command_output.push(record(output));
+                    if self.queued_jj_commands.is_empty()
+                        && cmd.sync()
                         && let Err(err) = self.sync()
                     {
-                        return self.handle_error(err);
+                        self.handle_error(err)?;
                     }
-                    self.finish_command_queue();
-                } else {
-                    self.show_queue_progress();
+                }
+                Err(JjCommandError::Other { err }) => return Err(err),
+                Err(JjCommandError::Failed { stderr }) => {
+                    self.command_output.push(record(stderr));
+                    break;
+                }
+                Err(JjCommandError::StaleWorkspace { stderr }) => {
+                    self.command_output.push(record(stderr));
+                    self.queued_jj_commands.push_front(cmd);
+                    self.update_stale_first();
                 }
             }
-            Err(JjCommandError::Other { err }) => return Err(err),
-            Err(JjCommandError::Failed { stderr }) => {
-                self.command_output.push(record(stderr));
-                self.finish_command_queue();
-            }
-            Err(JjCommandError::StaleWorkspace { stderr }) => {
-                self.command_output.push(record(stderr));
-                self.queued_jj_commands.insert(0, cmd);
-                self.queued_jj_commands.insert(
-                    0,
-                    JjCommand::jj_workspace_update_stale(self.global_args.clone()).into(),
-                );
-                self.show_queue_progress();
-            }
         }
-
+        let output = std::mem::take(&mut self.command_output);
+        self.clear();
+        self.set_info(Some(Info::Commands(output)));
         Ok(())
     }
 }

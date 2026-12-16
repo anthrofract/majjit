@@ -2,6 +2,7 @@
 
 use crate::{CommandOutput, Info, shell_out::strip_ansi};
 use anstyle::{AnsiColor, Style};
+use std::sync::Arc;
 use styled_str::{StyledString, StyledStringBuilder};
 
 mod help;
@@ -58,30 +59,39 @@ fn command_header(args: &[String]) -> [StyledString; 2] {
     [line.build(), StyledString::default()]
 }
 
-/// Format feedback, including the header of a command still in progress
-pub fn info(info: Info<'_>) -> Vec<StyledString> {
-    let mut lines = Vec::new();
+pub fn info(info: &Info) -> Vec<StyledString> {
     match info {
-        Info::Message(message) => lines.extend(message.lines().map(plain)),
-        Info::Error(error) => append_output(&mut lines, error),
-        Info::Commands { finished, running } => {
-            for (index, entry) in finished.iter().enumerate() {
-                if index > 0 {
-                    lines.push(StyledString::default());
-                }
-                let output = match entry {
-                    CommandOutput::Command { args, output } => {
-                        lines.extend(command_header(args));
-                        output
-                    }
-                    CommandOutput::StaleWorkspace(output) => output,
-                };
-                append_output(&mut lines, output);
-            }
-            if let Some(args) = running {
-                lines.extend(command_header(args));
-            }
+        Info::Message(message) => message.lines().map(plain).collect(),
+        Info::Error(error) => {
+            let mut lines = Vec::new();
+            append_output(&mut lines, error);
+            lines
         }
+        Info::Commands(finished) => commands(finished),
+    }
+}
+
+/// Include the current command header after earlier output
+pub fn progress(finished: &[Arc<CommandOutput>], running: &[String]) -> Vec<StyledString> {
+    let mut lines = commands(finished);
+    lines.extend(command_header(running));
+    lines
+}
+
+fn commands(finished: &[Arc<CommandOutput>]) -> Vec<StyledString> {
+    let mut lines = Vec::new();
+    for (index, entry) in finished.iter().enumerate() {
+        if index > 0 {
+            lines.push(StyledString::default());
+        }
+        let output = match entry.as_ref() {
+            CommandOutput::Command { args, output } => {
+                lines.extend(command_header(args));
+                output
+            }
+            CommandOutput::StaleWorkspace(output) => output,
+        };
+        append_output(&mut lines, output);
     }
     lines
 }
@@ -98,11 +108,9 @@ mod tests {
                 args: vec!["workspace".into(), "update-stale".into()],
                 output: "\x1b[32mUpdated\x1b[0m working copy\n".into(),
             },
-        ];
-        let lines = info(Info::Commands {
-            finished: &finished,
-            running: Some(&["status".into()]),
-        });
+        ]
+        .map(Arc::new);
+        let lines = progress(&finished, &["status".into()]);
         assert_eq!(
             lines.iter().map(StyledString::text).collect::<Vec<_>>(),
             [
@@ -128,12 +136,9 @@ mod tests {
 
     #[test]
     fn escape_sequences_in_arguments_are_literal_and_truncated_errors_stay_readable() {
-        let lines = info(Info::Commands {
-            finished: &[],
-            running: Some(&["describe".into(), "\x1b[31mred".into()]),
-        });
+        let lines = progress(&[], &["describe".into(), "\x1b[31mred".into()]);
         assert_eq!(lines[0].text(), r"❯ jj describe \x1b[31mred");
-        let error = info(Info::Error("\x1b[31mfailed\x1b["));
+        let error = info(&Info::Error("\x1b[31mfailed\x1b[".into()));
         assert!(error[0].text().starts_with("failed"));
         assert!(!error[0].text().contains('\x1b'));
     }

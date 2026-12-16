@@ -1,7 +1,7 @@
 use crate::{input::TextInput, log_list::LogListState, text, view::SelectionColors};
-use majjit_core::{Info, NodeId, Session, render};
+use majjit_core::{CommandOutput, NodeId, Session, render};
 use ratatui::{layout::Position, text::Text};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use terminal_colorsaurus::ColorPalette;
 
 pub struct Tui {
@@ -57,15 +57,8 @@ impl Tui {
             self.log_list_state.reindex(session.visible_nodes());
         }
         if changes.info_changed {
-            let info = session.info();
-            self.running = matches!(
-                info,
-                Some(Info::Commands {
-                    running: Some(_),
-                    ..
-                })
-            );
-            self.info = info.map(|info| text::text(render::info(info)));
+            self.running = false;
+            self.info = session.info().map(|info| text::text(render::info(info)));
         }
         if changes.selection_changed && !scrolled {
             self.log_list_state.reveal_selection(self.selected.as_ref());
@@ -78,6 +71,12 @@ impl Tui {
         } else {
             self.input = None;
         }
+    }
+
+    pub fn show_progress(&mut self, finished: &[Arc<CommandOutput>], running: &[String]) {
+        self.running = true;
+        self.info = Some(text::text(render::progress(finished, running)));
+        self.menu = None;
     }
 }
 

@@ -54,8 +54,11 @@ fn dispatch(session: &mut Session, command: Command) -> Result<()> {
     session.dispatch(command, |_| bail!("Unexpected file open"))
 }
 
-fn step(session: &mut Session) -> Result<()> {
-    session.process_jj_command_queue(|effect| bail!("Unexpected frontend effect: {effect:?}"))
+fn drain(session: &mut Session) -> Result<()> {
+    session.process_jj_command_queue(
+        |_, _| Ok(()),
+        |effect| bail!("Unexpected frontend effect: {effect:?}"),
+    )
 }
 
 fn start(repo: &Path) -> Result<Worker> {
@@ -68,16 +71,16 @@ fn next_event(worker: &mut Worker) -> Result<WorkerEvent> {
         .ok_or_else(|| anyhow!("Worker timed out"))
 }
 
-fn ready(worker: &mut Worker) -> Result<Box<Session>> {
-    let WorkerEvent::Ready(session) = next_event(worker)? else {
+fn ready(worker: &mut Worker) -> Result<&mut Session> {
+    let WorkerEvent::Ready = next_event(worker)? else {
         bail!("Expected the session");
     };
-    Ok(session)
+    Ok(worker.session_mut().unwrap())
 }
 
 /// Dispatches through the worker, failing on errors it reports in the info area
-fn run(worker: &mut Worker, session: Box<Session>, command: Command) -> Result<Box<Session>> {
-    worker.submit(session, Request::Dispatch(command))?;
+fn run(worker: &mut Worker, command: Command) -> Result<&mut Session> {
+    worker.submit(Request::Dispatch(command))?;
     let session = ready(worker)?;
     if let Some(Info::Error(e)) = session.info() {
         bail!("{e}");
@@ -85,17 +88,16 @@ fn run(worker: &mut Worker, session: Box<Session>, command: Command) -> Result<B
     Ok(session)
 }
 
-/// Queues a view and processes it, leaving its jj effect pending
-fn pending_view(
-    worker: &mut Worker,
-    session: Box<Session>,
-) -> Result<(Arc<JjEffect>, Reply<Output>)> {
+/// Dispatches a view, leaving its jj effect pending
+fn pending_view(worker: &mut Worker) -> Result<(Arc<JjEffect>, Reply<Output>)> {
     let view = Command::View {
         mode: ViewMode::Default,
     };
-    worker.submit(session, Request::Dispatch(view))?;
-    let session = ready(worker)?;
-    worker.submit(session, Request::ProcessQueue)?;
+    worker.submit(Request::Dispatch(view))?;
+    assert!(matches!(
+        next_event(worker)?,
+        WorkerEvent::Progress { finished, running } if finished.is_empty() && running[0] == "show"
+    ));
     let WorkerEvent::RunJj(effect, reply) = next_event(worker)? else {
         bail!("Expected a jj effect");
     };
@@ -106,27 +108,32 @@ fn pending_view(
 fn worker_holds_the_session_until_the_frontend_replies() -> Result<()> {
     in_repo(|repo| {
         let mut worker = start(repo)?;
-        let session = ready(&mut worker)?;
+        assert!(worker.session().is_none());
+        ready(&mut worker)?;
+        let selected = worker.session().unwrap().selected().cloned();
 
-        let (_, reply) = pending_view(&mut worker, session)?;
+        let (_, reply) = pending_view(&mut worker)?;
+        assert!(worker.session().is_none());
+        assert!(worker.submit(Request::Dispatch(Command::Refresh)).is_err());
         assert!(worker.wait_timeout(Duration::ZERO)?.is_none());
         reply.send(Err(anyhow!("viewer failed")))?;
         let session = ready(&mut worker)?;
+        assert_eq!(session.selected(), selected.as_ref());
         assert!(matches!(session.info(), Some(Info::Error(e)) if e.contains("viewer failed")));
 
-        let (_, reply) = pending_view(&mut worker, session)?;
+        let (_, reply) = pending_view(&mut worker)?;
         drop(reply);
         let session = ready(&mut worker)?;
-        assert!(matches!(session.info(), Some(Info::Message("Cancelled"))));
+        assert!(matches!(session.info(), Some(Info::Message(message)) if message == "Cancelled"));
 
-        let (effect, reply) = pending_view(&mut worker, session)?;
+        let (effect, reply) = pending_view(&mut worker)?;
         let JjEffect::View(spec) = effect.as_ref() else {
             bail!("Expected a view");
         };
         reply.send(Ok(spec.command(&[]).output()?))?;
         assert!(matches!(
             ready(&mut worker)?.info(),
-            Some(Info::Commands { running: None, .. })
+            Some(Info::Commands(_))
         ));
         Ok(())
     })
@@ -146,8 +153,8 @@ fn worker_reports_startup_failure_and_stops() -> Result<()> {
 fn dropping_the_worker_while_a_reply_is_outstanding_stops_it() -> Result<()> {
     in_repo(|repo| {
         let mut worker = start(repo)?;
-        let session = ready(&mut worker)?;
-        let (_, reply) = pending_view(&mut worker, session)?;
+        ready(&mut worker)?;
+        let (_, reply) = pending_view(&mut worker)?;
         let (dropped, done) = mpsc::channel();
         thread::spawn(move || {
             drop(worker);
@@ -210,17 +217,23 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
         let mut worker = start(repo)?;
         let s = ready(&mut worker)?;
         let previous = s.selected().unwrap().clone();
+        let previous_file = s
+            .visible_nodes()
+            .find(|n| n.id.kind() == NodeKind::File)
+            .unwrap()
+            .id;
         jj(repo, &["new"])?;
         fs::write(&file, "current\n")?;
-        let s = run(&mut worker, s, Command::Refresh)?;
+        let s = run(&mut worker, Command::Refresh)?;
+        assert!(!s.select(previous_file));
         assert_eq!(s.selected(), Some(&previous));
         assert_eq!(
             s.visible_nodes().find(|n| n.id == previous).unwrap().folded,
             Some(true)
         );
         assert_eq!(s.visible_nodes().next().unwrap().folded, Some(false));
-        let s = run(&mut worker, s, Command::MoveIn)?;
-        worker.submit(s, Request::Dispatch(Command::Open))?;
+        run(&mut worker, Command::MoveIn)?;
+        worker.submit(Request::Dispatch(Command::Open))?;
         let WorkerEvent::OpenFile(
             FileToOpen::Revision {
                 path,
@@ -238,11 +251,11 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
         assert_eq!(contents, "previous\n");
         reply.send(Ok(()))?;
 
-        let s = ready(&mut worker)?;
-        let s = run(&mut worker, s, Command::MoveIn)?;
+        ready(&mut worker)?;
+        let s = run(&mut worker, Command::MoveIn)?;
         assert!(s.visible_nodes().any(|n| n.id.kind() == NodeKind::Hunk));
         jj(repo, &["edit", "@-"])?;
-        let mut s = run(&mut worker, s, Command::Refresh)?;
+        let s = run(&mut worker, Command::Refresh)?;
         let file_id = {
             let mut nodes = s.visible_nodes();
             assert_eq!(nodes.next().unwrap().folded, Some(false));
@@ -251,8 +264,8 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
             assert_eq!(selected.folded, Some(true));
             selected.id
         };
-        s.select(file_id);
-        worker.submit(s, Request::Dispatch(Command::Open))?;
+        assert!(s.select(file_id));
+        worker.submit(Request::Dispatch(Command::Open))?;
         let WorkerEvent::OpenFile(FileToOpen::WorkingCopy(path), reply) = next_event(&mut worker)?
         else {
             bail!("Expected a working copy file");
@@ -261,7 +274,7 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
         reply.send(Ok(()))?;
         assert!(matches!(
             ready(&mut worker)?.info(),
-            Some(Info::Message("Opened notes.txt"))
+            Some(Info::Message(message)) if message == "Opened notes.txt"
         ));
         Ok(())
     })
@@ -293,14 +306,17 @@ fn file_view_from_outside_the_workspace_limits_the_diff_to_the_selected_path() -
             },
         )?;
         let mut diff = String::new();
-        s.process_jj_command_queue(|effect| {
-            let JjEffect::View(spec) = effect.as_ref() else {
-                bail!("Expected a diff view")
-            };
-            let output = spec.command(&[]).output()?;
-            diff = String::from_utf8_lossy(&output.stdout).into_owned();
-            Ok(Some(output))
-        })?;
+        s.process_jj_command_queue(
+            |_, _| Ok(()),
+            |effect| {
+                let JjEffect::View(spec) = effect.as_ref() else {
+                    bail!("Expected a diff view")
+                };
+                let output = spec.command(&[]).output()?;
+                diff = String::from_utf8_lossy(&output.stdout).into_owned();
+                Ok(Some(output))
+            },
+        )?;
         assert!(diff.contains("selected content"));
         assert!(!diff.contains("unrelated content"));
         Ok(())
@@ -325,7 +341,7 @@ fn restoring_a_literal_file_does_not_touch_files_matching_its_name_as_a_glob() -
                 mode: RestoreMode::ChangesIn,
             },
         )?;
-        step(&mut s)?;
+        drain(&mut s)?;
         assert!(!repo.join(selected).exists());
         assert_eq!(fs::read_to_string(repo.join("invoice1.txt"))?, "keep\n");
         Ok(())
@@ -347,7 +363,7 @@ fn file_picker_and_diff_keep_literal_quotes_and_backslashes() -> Result<()> {
         dispatch(&mut s, Command::MoveIn)?;
         dispatch(&mut s, Command::MoveIn)?;
         assert!(s.visible_nodes().any(|node| matches!(node.content,
-            crate::NodeContent::Line(text) if text.contains("contents"))));
+            crate::NodeContent::Line { text, old_line: None, new_line: Some(1) } if text.contains("contents"))));
         Ok(())
     })
 }
@@ -359,16 +375,17 @@ fn custom_commands_and_workspace_destinations_are_relative_to_the_caller() -> Re
         let mut s = session(repo)?;
         dispatch(&mut s, Command::Custom)?;
         s.submit_prompt(Some(Answer::Text("file show repo/notes.txt".into())))?;
-        step(&mut s)?;
+        drain(&mut s)?;
         assert!(matches!(
             s.info(),
-            Some(Info::Commands { finished: [CommandOutput::Command { output, .. }], .. })
-                if output == "from the caller\n"
+            Some(Info::Commands(finished)) if matches!(
+                finished[0].as_ref(), CommandOutput::Command { output, .. } if output == "from the caller\n"
+            )
         ));
 
         dispatch(&mut s, Command::WorkspaceAddPathOnly)?;
         s.submit_prompt(Some(Answer::Text("sibling".into())))?;
-        step(&mut s)?;
+        drain(&mut s)?;
         assert!(repo.with_file_name("sibling").join(".jj").is_dir());
         Ok(())
     })
@@ -423,7 +440,7 @@ fn bookmark_rename_applies_both_prompt_answers_and_refreshes_the_picker() -> Res
             .unwrap();
         s.submit_prompt(Some(Answer::Choice(alpha)))?;
         s.submit_prompt(Some(Answer::Text("renamed".into())))?;
-        step(&mut s)?;
+        drain(&mut s)?;
         dispatch(&mut s, Command::SelectByBookmark)?;
         let PromptKind::Select { candidates } = &s.prompt().unwrap().kind else {
             bail!("Expected bookmarks in the refreshed log");
@@ -449,7 +466,7 @@ fn bookmark_picker_keeps_the_original_target_after_navigation() -> Result<()> {
             .unwrap();
         s.select(other.id);
         s.submit_prompt(Some(Answer::Choice(0)))?;
-        step(&mut s)?;
+        drain(&mut s)?;
         let target = jj(repo, &["log", "-r", "feature", "-G", "-T", "commit_id"])?;
         assert_eq!(original.commit_id(), Some(target.as_str()));
         Ok(())
@@ -464,21 +481,35 @@ fn stale_workspace_is_updated_before_retrying_the_original_command() -> Result<(
             repo,
             &["workspace", "add", "-r", "@", other.to_str().unwrap()],
         )?;
-        let mut s = session(&other)?;
-        dispatch(&mut s, Command::DescribeInline)?;
-        s.submit_prompt(Some(Answer::Text("queued edit".into())))?;
-
+        let mut worker = start(&other)?;
+        ready(&mut worker)?;
+        run(&mut worker, Command::DescribeInline)?;
         fs::write(repo.join("new-file"), "from parent\n")?;
         jj(repo, &["util", "snapshot"])?;
-        step(&mut s)?;
-        assert!(
-            matches!(s.info(), Some(Info::Commands { running: Some(args), .. })
-            if args == ["workspace", "update-stale"])
-        );
-        step(&mut s)?;
+        worker.submit(Request::SubmitPrompt(Some(Answer::Text(
+            "queued edit".into(),
+        ))))?;
+
+        let WorkerEvent::Progress {
+            running: describe, ..
+        } = next_event(&mut worker)?
+        else {
+            bail!("Expected the original command");
+        };
+        assert_eq!(describe[0], "describe");
+        assert!(matches!(
+            next_event(&mut worker)?,
+            WorkerEvent::Progress { finished, running }
+            if running == ["workspace", "update-stale"] && matches!(finished[0].as_ref(), CommandOutput::Command { .. })
+        ));
+        assert!(matches!(
+            next_event(&mut worker)?,
+            WorkerEvent::Progress { finished, running }
+            if running == describe && matches!(finished[1].as_ref(), CommandOutput::Command { args, .. } if args == &["workspace", "update-stale"])
+        ));
+        let s = ready(&mut worker)?;
+        assert!(matches!(s.info(), Some(Info::Commands(finished)) if finished.len() == 3));
         assert_eq!(fs::read_to_string(other.join("new-file"))?, "from parent\n");
-        step(&mut s)?;
-        assert!(!s.has_queued_jj_commands());
         assert_eq!(
             jj(
                 &other,

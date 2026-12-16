@@ -12,9 +12,9 @@ mod worker;
 
 pub use log_tree::{DiffStat, FileStatus, NodeContent, NodeId, NodeKind, VisibleNode};
 
-#[cfg(feature = "test-fixtures")]
-pub use model::fixture;
 pub use model::{Changes, CommandOutput, DEFAULT_REVSET, FileToOpen, Info, Session};
 pub use op_heads::OperationMonitor;
 pub use shell_out::{JjCommandSpec, JjEffect};
+#[cfg(feature = "test-fixtures")]
+pub use worker::fixture;
 pub use worker::{Reply, Request, Worker, WorkerEvent};

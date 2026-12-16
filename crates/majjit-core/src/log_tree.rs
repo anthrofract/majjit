@@ -508,11 +508,19 @@ impl FileDiff {
                     .into_iter()
                     .flatten()
                     .enumerate()
-                    .map(move |(line, text)| VisibleNode {
+                    .map(move |(line, content)| VisibleNode {
                         id: id(Child::Line(self.path.clone(), index, line)),
                         folded: None,
-                        content: match text {
-                            DiffHunkLine::Text(text) => NodeContent::Line(text),
+                        content: match content {
+                            DiffHunkLine::Text {
+                                text,
+                                old_line,
+                                new_line,
+                            } => NodeContent::Line {
+                                text,
+                                old_line: *old_line,
+                                new_line: *new_line,
+                            },
                             DiffHunkLine::Divider => NodeContent::Divider,
                         },
                     });
@@ -592,7 +600,7 @@ impl Foldable for FileDiff {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DiffHunk {
     unfolded: bool,
     diff_hunk_lines: Vec<DiffHunkLine>,
@@ -604,60 +612,61 @@ struct DiffHunk {
 
 #[derive(Debug)]
 enum DiffHunkLine {
-    Text(String),
+    Text {
+        text: String,
+        old_line: Option<u32>,
+        new_line: Option<u32>,
+    },
     Divider,
 }
 
+/// Reads the source line numbers of one `jj diff --color-words` line. jj
+/// prefixes source lines with `{old:>4} {new:>4}: `, blanking the number of a
+/// side the line is absent from, so a lone number is old when blanks follow it
+/// and new otherwise. Markers such as `...` (optionally labeled), `(empty)`,
+/// `(binary)` and conflict headers have no prefix and no line numbers.
+fn line_numbers(plain: &str) -> Result<(Option<u32>, Option<u32>)> {
+    let Some((prefix, _)) = plain
+        .split_once(':')
+        .filter(|(prefix, _)| prefix.bytes().all(|b| b == b' ' || b.is_ascii_digit()))
+    else {
+        return Ok((None, None));
+    };
+    let mut numbers = prefix.split_whitespace();
+    Ok(match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(old), Some(new), None) => (Some(old.parse()?), Some(new.parse()?)),
+        (Some(old), None, None) if prefix.ends_with(' ') => (Some(old.parse()?), None),
+        (Some(new), None, None) => (None, Some(new.parse()?)),
+        _ => bail!("Cannot parse diff hunk line: {plain:?}"),
+    })
+}
+
 impl DiffHunk {
-    fn new(diff_hunk_lines: Vec<DiffHunkLine>) -> Result<Self> {
-        let (old_start, new_start) = Self::find_line_nums(diff_hunk_lines.iter())?;
-        let (old_end, new_end) = Self::find_line_nums(diff_hunk_lines.iter().rev())?;
-        Ok(Self {
+    fn new() -> Self {
+        Self {
             unfolded: true,
-            diff_hunk_lines,
-            old_start,
-            old_end,
-            new_start,
-            new_end,
-        })
+            ..Self::default()
+        }
     }
 
-    fn find_line_nums<'a>(lines: impl Iterator<Item = &'a DiffHunkLine>) -> Result<(u32, u32)> {
-        static LINE_NUMS: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^\s*(\d+)?\s+(\d+)?:").unwrap());
-        let mut old = None;
-        let mut new = None;
-        for line in lines {
-            let DiffHunkLine::Text(line) = line else {
-                continue;
-            };
-            let text = strip_ansi(line);
-            let trimmed = text.trim();
-            // jj can label omitted context with the enclosing declaration
-            let is_context_marker = trimmed
-                .strip_prefix("...")
-                .is_some_and(|label| label.is_empty() || label.starts_with(char::is_whitespace));
-            if matches!(trimmed, "~" | "(binary)" | "(empty)") || is_context_marker {
-                continue;
-            }
-            let captures = LINE_NUMS
-                .captures(&text)
-                .ok_or_else(|| anyhow!("Cannot parse diff hunk line: {text:?}"))?;
-            if old.is_none()
-                && let Some(number) = captures.get(1)
-            {
-                old = Some(number.as_str().parse()?);
-            }
-            if new.is_none()
-                && let Some(number) = captures.get(2)
-            {
-                new = Some(number.as_str().parse()?);
-            }
-            if old.is_some() && new.is_some() {
-                break;
+    /// Line numbers start at 1, so a zero start marks a side without lines
+    fn push(&mut self, text: &str, old_line: Option<u32>, new_line: Option<u32>) {
+        for (line, start, end) in [
+            (old_line, &mut self.old_start, &mut self.old_end),
+            (new_line, &mut self.new_start, &mut self.new_end),
+        ] {
+            if let Some(line) = line {
+                if *start == 0 {
+                    *start = line;
+                }
+                *end = line;
             }
         }
-        Ok((old.unwrap_or(0), new.unwrap_or(0)))
+        self.diff_hunk_lines.push(DiffHunkLine::Text {
+            text: text.to_owned(),
+            old_line,
+            new_line,
+        });
     }
 
     fn load_all(global_args: &GlobalArgs, commit_id: &str, file: &str) -> Result<Vec<Self>> {
@@ -667,19 +676,18 @@ impl DiffHunk {
 
     fn parse(output: &str) -> Result<Vec<Self>> {
         let mut hunks = Vec::new();
-        let mut lines = Vec::new();
+        let mut hunk = None;
         for raw in output.trim().lines().skip(1) {
-            if strip_ansi(raw).trim() == "..." {
-                if !lines.is_empty() {
-                    hunks.push(Self::new(std::mem::take(&mut lines))?);
-                }
+            let plain = strip_ansi(raw);
+            if plain.trim() == "..." {
+                hunks.extend(hunk.take());
             } else {
-                lines.push(DiffHunkLine::Text(raw.to_owned()));
+                let (old_line, new_line) = line_numbers(&plain)?;
+                hunk.get_or_insert_with(Self::new)
+                    .push(raw, old_line, new_line);
             }
         }
-        if !lines.is_empty() {
-            hunks.push(Self::new(lines)?);
-        }
+        hunks.extend(hunk);
         if let Some(last) = hunks.last_mut() {
             last.diff_hunk_lines.push(DiffHunkLine::Divider);
         }

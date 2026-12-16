@@ -135,7 +135,14 @@ pub enum NodeContent<'a> {
         new_start: u32,
         new_end: u32,
     },
-    Line(&'a str),
+    /// A diff line with its source line numbers on each side of the diff;
+    /// a side's number is absent when the line is not on that side, and
+    /// both are absent for markers such as omitted context
+    Line {
+        text: &'a str,
+        old_line: Option<u32>,
+        new_line: Option<u32>,
+    },
     Divider,
     Info(&'a str),
 }
