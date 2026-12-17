@@ -20,7 +20,7 @@ pub fn log<'a>(
 #[derive(Default)]
 struct LogRenderer {
     graph_indent: StyledString,
-    line_num_padding: &'static str,
+    line_num_width: usize,
     /// Reused when formatting numbers
     scratch: String,
 }
@@ -91,9 +91,8 @@ impl LogRenderer {
                 new_start,
                 new_end,
             } => {
-                // jj pads line numbers to four digits; trim the excess
-                let digits = old_end.max(new_end).checked_ilog10().unwrap_or(0) as usize;
-                self.line_num_padding = &"   "[..3_usize.saturating_sub(digits)];
+                self.line_num_width =
+                    old_end.max(new_end).checked_ilog10().unwrap_or(0) as usize + 1;
 
                 let old_len = if old_end == 0 {
                     0
@@ -115,24 +114,25 @@ impl LogRenderer {
                 );
                 vec![line.build()]
             }
-            NodeContent::Line { text, .. } => {
-                let text = ansi(text);
-                let text = text.as_str();
-                // Only the first run of surplus line number padding is removed,
-                // within a single span
-                let mut padding = self.line_num_padding;
-
+            NodeContent::Line { text, source } => {
                 let mut line = self.indent();
                 line.push_text("  ");
-                for span in text.spans() {
-                    line.push_style(span.style);
-                    match span.text.find(padding).filter(|_| !padding.is_empty()) {
-                        Some(pos) => {
-                            push_detabbed(&mut line, &span.text[..pos]);
-                            push_detabbed(&mut line, &span.text[pos + padding.len()..]);
-                            padding = "";
+                if let Some(text) = text {
+                    push_jj_line(&mut line, text, self.line_num_width);
+                } else if source.old_line.is_some() || source.new_line.is_some() {
+                    let width = self.line_num_width;
+                    for (number, color, suffix) in [
+                        (source.old_line, AnsiColor::Red, " "),
+                        (source.new_line, AnsiColor::Green, ": "),
+                    ] {
+                        if let Some(n) = number {
+                            line.push_style(color.on_default());
+                            push_fmt(&mut line, &mut self.scratch, format_args!("{n:width$}"));
+                        } else {
+                            push_fmt(&mut line, &mut self.scratch, format_args!("{:width$}", ""));
                         }
-                        None => push_detabbed(&mut line, span.text),
+                        line.push_style(Style::new());
+                        line.push_text(suffix);
                     }
                 }
                 vec![line.build()]
@@ -176,6 +176,22 @@ fn push_stat(
     if show_zeros || stat.lines_deleted != 0 {
         line.push_style(AnsiColor::Red.on_default());
         push_fmt(line, scratch, format_args!(" -{}", stat.lines_deleted));
+    }
+}
+
+fn push_jj_line(line: &mut StyledStringBuilder, text: &str, width: usize) {
+    // Only the first run of surplus line number padding is removed, within a single span
+    let mut padding = &"   "[..4_usize.saturating_sub(width)];
+    for span in ansi(text).as_str().spans() {
+        line.push_style(span.style);
+        match span.text.find(padding).filter(|_| !padding.is_empty()) {
+            Some(pos) => {
+                push_detabbed(line, &span.text[..pos]);
+                push_detabbed(line, &span.text[pos + padding.len()..]);
+                padding = "";
+            }
+            None => push_detabbed(line, span.text),
+        }
     }
 }
 

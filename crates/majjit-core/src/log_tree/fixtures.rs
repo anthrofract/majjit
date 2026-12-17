@@ -43,7 +43,10 @@ fn expanded_log_with(diff: &str) -> Result<JjLog> {
     file.diff_hunks = DiffHunk::parse(diff)?;
     file.loaded = true;
     file.unfolded = true;
-    Ok(JjLog { log_tree })
+    Ok(JjLog {
+        log_tree,
+        ..JjLog::default()
+    })
 }
 
 #[test]
@@ -73,6 +76,7 @@ fn diff_line_identity_survives_reordered_revisions_and_files() -> Result<()> {
 fn log_keeps_revision_targets_separate_from_display_text() -> Result<()> {
     let log = JjLog {
         log_tree: CommitOrText::parse(LOG, "@ | root()")?,
+        ..JjLog::default()
     };
     let current = log.get_current_commit().unwrap();
     assert_eq!(current.change_id, "qpzmwktr");
@@ -107,6 +111,7 @@ fn escaped_unit_separators_and_spoofed_description_headers_parse_cleanly() -> Re
     );
     let log = JjLog {
         log_tree: CommitOrText::parse(&log_str, "@")?,
+        ..JjLog::default()
     };
     assert_eq!(log.commits().count(), 1);
     assert_eq!(
@@ -222,10 +227,11 @@ fn diff_lines_keep_their_text_and_number_each_side_independently() -> Result<()>
                     ranges.push((old_start, old_end, new_start, new_end));
                 }
                 NodeContent::Line {
-                    text,
-                    old_line,
-                    new_line,
-                } => lines.push((text, (old_line, new_line))),
+                    text: Some(text),
+                    source,
+                } => {
+                    lines.push((text, (source.old_line, source.new_line)));
+                }
                 _ => {}
             }
         }

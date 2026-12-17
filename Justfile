@@ -12,4 +12,4 @@ run *args:
 
 test-nvim:
     cargo build -p majjit-nvim
-    env -i PATH="$PATH" HOME="$HOME" nvim --clean -i NONE --headless -l crates/majjit-nvim/tests/plugin.lua target/debug
+    deps=$(nix build --no-link --print-out-paths .#majjit-nvim.testEnv) && env -i PATH="$deps/bin:$PATH" HOME="$HOME" nvim --clean -i NONE --headless --cmd "set packpath^=$deps" -l crates/majjit-nvim/tests/plugin.lua target/debug

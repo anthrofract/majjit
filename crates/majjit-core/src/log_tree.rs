@@ -24,15 +24,36 @@ pub enum DiffLine {
     New(u32),
 }
 
-#[derive(Debug, Default)]
+/// One-based source line numbers; both are absent for markers such as a binary file message
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SourceLine {
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+}
+
+/// Returns the hunks of the file node, each with its lines in display order;
+/// absent to parse `jj diff` instead
+pub(crate) type DiffLoader =
+    Option<Arc<dyn Fn(NodeId) -> Result<Vec<Vec<SourceLine>>> + Send + Sync>>;
+
+#[derive(Default)]
 pub struct JjLog {
     log_tree: LogTree,
+    diff_loader: DiffLoader,
 }
 
 impl JjLog {
+    pub(crate) fn new(diff_loader: DiffLoader) -> Self {
+        Self {
+            log_tree: LogTree::new(),
+            diff_loader,
+        }
+    }
+
     pub fn load_log_tree(&mut self, global_args: &GlobalArgs, revset: &str) -> Result<()> {
         let mut next = Self {
             log_tree: CommitOrText::load_all(global_args, revset)?,
+            diff_loader: self.diff_loader.clone(),
         };
         if let (Some(old), Some(new)) = (self.get_current_commit(), next.get_current_commit())
             && old.change_id != new.change_id
@@ -76,7 +97,7 @@ impl JjLog {
             let commit_id = commit.commit_id.clone();
             for (path, file) in &mut commit.file_diffs {
                 if old.file_diffs.get(path).is_some_and(|file| file.unfolded) {
-                    file.toggle_fold(global_args, &commit_id)?;
+                    file.toggle_fold(global_args, &self.diff_loader, &commit_id)?;
                 }
             }
         }
@@ -199,21 +220,14 @@ impl JjLog {
                     .or((hunk.old_start != 0).then_some(DiffLine::Old(hunk.old_start)))
             }
             Child::Line(path, hunk, line) => {
-                let line = commit
-                    .file_diffs
-                    .get(path)?
-                    .diff_hunks
-                    .get(*hunk)?
-                    .diff_hunk_lines
-                    .get(*line)?;
-                match line {
-                    DiffHunkLine::Text {
-                        old_line, new_line, ..
-                    } => new_line
-                        .map(DiffLine::New)
-                        .or_else(|| old_line.map(DiffLine::Old)),
-                    DiffHunkLine::Divider => None,
-                }
+                let hunk = commit.file_diffs.get(path)?.diff_hunks.get(*hunk)?;
+                let DiffHunkLine::Line { source, .. } = hunk.diff_hunk_lines.get(*line)? else {
+                    return None;
+                };
+                source
+                    .new_line
+                    .map(DiffLine::New)
+                    .or_else(|| source.old_line.map(DiffLine::Old))
             }
         }
     }
@@ -268,7 +282,7 @@ impl JjLog {
             Child::Root => commit.toggle_fold(global_args),
             Child::File(path) => {
                 if let Some(file) = commit.file_diffs.get_mut(path) {
-                    file.toggle_fold(global_args, &commit_id)?;
+                    file.toggle_fold(global_args, &self.diff_loader, &commit_id)?;
                 }
                 Ok(())
             }
@@ -309,7 +323,7 @@ impl JjLog {
                 let Some(file) = commit.file_diffs.get_mut(path) else {
                     return Ok((false, None));
                 };
-                let expanded = file.expand(global_args, &commit_id)?;
+                let expanded = file.expand(global_args, &self.diff_loader, &commit_id)?;
                 (
                     expanded,
                     file.diff_hunks
@@ -573,19 +587,36 @@ impl FileDiff {
         !self.unfolded
     }
 
-    fn toggle_fold(&mut self, global_args: &GlobalArgs, commit_id: &str) -> Result<()> {
+    fn toggle_fold(
+        &mut self,
+        global_args: &GlobalArgs,
+        diff_loader: &DiffLoader,
+        commit_id: &Arc<str>,
+    ) -> Result<()> {
         if !self.loaded {
-            self.diff_hunks = DiffHunk::load_all(global_args, commit_id, &self.path)?;
+            self.diff_hunks = match diff_loader {
+                None => DiffHunk::load_all(global_args, commit_id, &self.path)?,
+                Some(load) => {
+                    let file = NodeId::commit(commit_id.clone())
+                        .with_child(Child::File(self.path.clone()));
+                    DiffHunk::from_source(load(file)?)
+                }
+            };
             self.loaded = true;
         }
         self.unfolded = !self.unfolded;
         Ok(())
     }
 
-    fn expand(&mut self, global_args: &GlobalArgs, commit_id: &str) -> Result<bool> {
+    fn expand(
+        &mut self,
+        global_args: &GlobalArgs,
+        diff_loader: &DiffLoader,
+        commit_id: &Arc<str>,
+    ) -> Result<bool> {
         let folded = self.is_folded();
         if folded {
-            self.toggle_fold(global_args, commit_id)?;
+            self.toggle_fold(global_args, diff_loader, commit_id)?;
         }
         Ok(folded)
     }
@@ -631,14 +662,9 @@ impl FileDiff {
                         id: id(Child::Line(self.path.clone(), index, line)),
                         folded: None,
                         content: match content {
-                            DiffHunkLine::Text {
-                                text,
-                                old_line,
-                                new_line,
-                            } => NodeContent::Line {
-                                text,
-                                old_line: *old_line,
-                                new_line: *new_line,
+                            DiffHunkLine::Line { source, text } => NodeContent::Line {
+                                source: *source,
+                                text: text.as_deref(),
                             },
                             DiffHunkLine::Divider => NodeContent::Divider,
                         },
@@ -708,10 +734,9 @@ struct DiffHunk {
 
 #[derive(Debug)]
 enum DiffHunkLine {
-    Text {
-        text: String,
-        old_line: Option<u32>,
-        new_line: Option<u32>,
+    Line {
+        source: SourceLine,
+        text: Option<String>,
     },
     Divider,
 }
@@ -760,10 +785,10 @@ impl DiffHunk {
     }
 
     /// Line numbers start at 1, so a zero start marks a side without lines
-    fn push(&mut self, text: &str, old_line: Option<u32>, new_line: Option<u32>) {
+    fn push(&mut self, source: SourceLine, text: Option<String>) {
         for (line, start, end) in [
-            (old_line, &mut self.old_start, &mut self.old_end),
-            (new_line, &mut self.new_start, &mut self.new_end),
+            (source.old_line, &mut self.old_start, &mut self.old_end),
+            (source.new_line, &mut self.new_start, &mut self.new_end),
         ] {
             if let Some(line) = line {
                 if *start == 0 {
@@ -772,11 +797,30 @@ impl DiffHunk {
                 *end = line;
             }
         }
-        self.diff_hunk_lines.push(DiffHunkLine::Text {
-            text: text.to_owned(),
-            old_line,
-            new_line,
-        });
+        self.diff_hunk_lines
+            .push(DiffHunkLine::Line { source, text });
+    }
+
+    fn from_source(source: Vec<Vec<SourceLine>>) -> Vec<Self> {
+        let hunks = source
+            .into_iter()
+            .map(|lines| {
+                let mut hunk = Self::new();
+                hunk.diff_hunk_lines.reserve(lines.len() + 1);
+                for line in lines {
+                    hunk.push(line, None);
+                }
+                hunk
+            })
+            .collect();
+        Self::end_with_divider(hunks)
+    }
+
+    fn end_with_divider(mut hunks: Vec<Self>) -> Vec<Self> {
+        if let Some(last) = hunks.last_mut() {
+            last.diff_hunk_lines.push(DiffHunkLine::Divider);
+        }
+        hunks
     }
 
     fn load_all(global_args: &GlobalArgs, commit_id: &str, file: &str) -> Result<Vec<Self>> {
@@ -794,13 +838,10 @@ impl DiffHunk {
             } else {
                 let (old_line, new_line) = line_numbers(&plain)?;
                 hunk.get_or_insert_with(Self::new)
-                    .push(raw, old_line, new_line);
+                    .push(SourceLine { old_line, new_line }, Some(raw.to_owned()));
             }
         }
         hunks.extend(hunk);
-        if let Some(last) = hunks.last_mut() {
-            last.diff_hunk_lines.push(DiffHunkLine::Divider);
-        }
-        Ok(hunks)
+        Ok(Self::end_with_divider(hunks))
     }
 }

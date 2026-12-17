@@ -1,10 +1,17 @@
 {
   description = "Majjit: A TUI to manipulate the Jujutsu DAG";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    difftastic-nvim.url = "github:anthrofract/difftastic.nvim";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      difftastic-nvim,
+    }:
     let
       systems = [
         "aarch64-darwin"
@@ -36,15 +43,29 @@
 
       mkMajjitNvim =
         pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          # Use the plugin's package set for Neovim 0.13 and its diff tools
+          testPkgs = difftastic-nvim.inputs.nixpkgs.legacyPackages.${system};
+          testEnv = testPkgs.symlinkJoin {
+            name = "majjit-nvim-test-env";
+            paths = [
+              testPkgs.difftastic
+              testPkgs.jujutsu
+              testPkgs.neovim
+              (testPkgs.vimUtils.packDir {
+                majjit-test.start = [ difftastic-nvim.packages.${system}.default ];
+              })
+            ];
+          };
+        in
         pkgs.rustPlatform.buildRustPackage {
           pname = "majjit-nvim";
           version = "0.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeInstallCheckInputs = [
-            pkgs.jujutsu
-            pkgs.neovim
-          ];
+          nativeInstallCheckInputs = [ testEnv ];
+          passthru = { inherit testEnv; };
           cargoBuildFlags = [
             "-p"
             "majjit-nvim"
@@ -58,7 +79,7 @@
           '';
           installCheckPhase = ''
             runHook preInstallCheck
-            HOME=$TMPDIR nvim --clean -i NONE --headless --cmd "set rtp^=$out" -l crates/majjit-nvim/tests/plugin.lua
+            HOME=$TMPDIR nvim --clean -i NONE --headless --cmd "set rtp^=$out packpath^=${testEnv}" -l crates/majjit-nvim/tests/plugin.lua
             runHook postInstallCheck
           '';
         };

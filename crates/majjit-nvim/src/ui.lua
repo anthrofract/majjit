@@ -10,9 +10,34 @@ local function draw(buf, text, start, stop)
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, start, stop, false, text.lines)
   vim.bo[buf].modifiable = false
+  local opts = {}
   for _, mark in ipairs(text.marks) do
-    api.nvim_buf_set_extmark(buf, ns, start + mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
+    local line = start + mark[1]
+    opts.hl_group, opts.priority = mark[4], mark[5]
+    opts.end_col = mark[3] or 0
+    opts.end_row = not mark[3] and line + 1 or nil
+    opts.hl_eol = not mark[3]
+    api.nvim_buf_set_extmark(buf, ns, line, mark[2], opts)
   end
+end
+
+local function draw_log(buf, log)
+  local marks = log.marks
+  for first, hunk in pairs(log.hunks) do
+    for i, row in ipairs(hunk) do
+      local index = first + i - 1
+      local prefix = log.lines[index]
+      log.lines[index] = prefix .. row.text
+      if row.line_hl then
+        marks[#marks + 1] = { index - 1, #prefix, nil, row.line_hl, 150 }
+      end
+      for _, span in ipairs(row.highlights) do
+        marks[#marks + 1] =
+          { index - 1, #prefix + span.start_col, #prefix + span.end_col, span.hl_group, span.priority }
+      end
+    end
+  end
+  draw(buf, log, first_node - 1)
 end
 
 local function wake()
@@ -71,7 +96,7 @@ local function draw_header(buf, repository, revset, ignore_immutable)
   draw(buf, { lines = { line, "" }, marks = marks }, 0, first_node - 1)
 end
 
-local function open(start, panel_factory, run)
+local function open(start, panel_factory, run, diff_factory)
   local previous = api.nvim_get_current_buf()
   if views[previous] then
     return
@@ -94,6 +119,7 @@ local function open(start, panel_factory, run)
   local buf = api.nvim_create_buf(false, true)
   local win = api.nvim_get_current_win()
   local panel, scroll, resize = panel_factory(draw, ns)
+  local preload, load_diff = diff_factory(root)
   local opts = { buffer = buf, nowait = true }
   local mapped = {}
   local cleanup
@@ -177,7 +203,8 @@ local function open(start, panel_factory, run)
       draw_header(buf, repository, revset, ignore_immutable)
     end
     if update.log then
-      draw(buf, update.log, first_node - 1)
+      draw_log(buf, update.log)
+      preload(update.log.files)
     end
     if update.cursor then
       api.nvim_win_set_cursor(win, { update.cursor, 0 })
@@ -190,7 +217,9 @@ local function open(start, panel_factory, run)
     if update.panel or not update.command or update.command.interactive then
       panel(update.panel, win)
     end
-    if update.diff then
+    if update.inline then
+      load_diff(update.inline, update.reply)
+    elseif update.diff then
       open_diff(update.diff)
     elseif update.file then
       local ok, err = pcall(open_file, win, update.file)
@@ -283,6 +312,7 @@ local function open(start, panel_factory, run)
       views[buf] = nil
       api.nvim_del_autocmd(colors)
       api.nvim_del_autocmd(resize_id)
+      preload({})
       view:close()
       panel(nil)
       if cleanup then
@@ -344,10 +374,10 @@ local function open(start, panel_factory, run)
   vim.wo[win][0].cursorline = false
 end
 
-local function init(start, panel_factory, run)
+local function init(start, panel_factory, run, diff_factory)
   return {
     open = function()
-      open(start, panel_factory, run)
+      open(start, panel_factory, run, diff_factory)
     end,
   }
 end

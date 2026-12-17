@@ -1,6 +1,6 @@
 use crate::{
     command::Command,
-    log_tree::{Commit, DiffLine, JjLog, NodeId, NodeKind, VisibleNode},
+    log_tree::{Commit, DiffLine, DiffLoader, JjLog, NodeId, NodeKind, VisibleNode},
     prompt::{Answer, Candidate, Prompt, PromptId, PromptKind},
     shell_out::{CommandResult, GlobalArgs, JjCommand, JjCommandError, JjEffect, QueuedJjCommand},
 };
@@ -90,9 +90,14 @@ pub(crate) fn fixture() -> Result<Session> {
 }
 
 impl Session {
-    pub(crate) fn new(repository: &str, caller_cwd: PathBuf, revset: String) -> Result<Self> {
+    pub(crate) fn new(
+        repository: &str,
+        caller_cwd: PathBuf,
+        revset: String,
+        diff_loader: DiffLoader,
+    ) -> Result<Self> {
         let repository = JjCommand::jj_ensure_valid_repo(repository, &caller_cwd)?;
-        let mut session = Self::with_log(repository, caller_cwd, revset, JjLog::default())?;
+        let mut session = Self::with_log(repository, caller_cwd, revset, JjLog::new(diff_loader))?;
         session.sync().or_else(|err| session.handle_error(err))?;
         Ok(session)
     }
@@ -169,6 +174,11 @@ impl Session {
 
     pub fn take_changes(&mut self) -> Changes {
         std::mem::take(&mut self.changes)
+    }
+
+    /// Whether the commit of `id` is still in the loaded log
+    pub fn contains_commit(&self, id: &NodeId) -> bool {
+        self.jj_log.get_tree_commit(id).is_some()
     }
 
     pub fn saved(&self) -> Option<&NodeId> {

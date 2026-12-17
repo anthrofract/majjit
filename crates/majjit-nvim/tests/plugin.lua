@@ -308,6 +308,112 @@ open()
 assert(contents():find("two\\nlines", 1, true))
 key("q")
 
+-- Inline diffs keep raw source text with per-hunk number columns and source byte offsets
+local fixture = {
+  "local M = {}",
+  "local unused = true",
+  "",
+  "function M.greet(name)",
+  '\treturn "héllo " .. name .. "?"',
+  "end",
+  "",
+  "function M.one() return 1 end",
+  "function M.two() return 2 end",
+  "function M.three() return 3 end",
+  "function M.four() return 4 end",
+  "function M.five() return 5 end",
+  "",
+  "return M",
+}
+local removed = fixture[5]
+jj("new", "-m", "Fixture base")
+vim.fn.writefile(fixture, "fixture.lua")
+jj("new", "-m", "Fixture change")
+table.remove(fixture, 2)
+fixture[4] = '\treturn "héllo " .. name .. "!"'
+table.insert(fixture, 12, "function M.six() return 6 end")
+vim.fn.writefile(fixture, "fixture.lua")
+local added, context = fixture[4], fixture[9]
+
+-- Returns the buffer row and the byte column where its source text starts
+local function diff_row(columns, text)
+  for row, line in ipairs(api.nvim_buf_get_lines(0, 0, -1, false)) do
+    if vim.endswith(line, columns .. ": " .. text) then
+      return row, #line - #text
+    end
+  end
+end
+
+local function highlight(row, group)
+  for _, mark in ipairs(api.nvim_buf_get_extmarks(0, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })) do
+    local details = mark[4]
+    if details.hl_group == group then
+      return vim.fn.getline(row):sub(mark[3] + 1, details.end_col)
+    end
+  end
+end
+
+local function open_fixture()
+  open()
+  vim.fn.search("modified fixture.lua")
+  key("<Tab>")
+  wait(function()
+    return diff_row("10  9", context)
+  end)
+end
+
+open_fixture()
+local deleted, base = diff_row("5  ", removed)
+local inserted, inserted_base = diff_row("  4", added)
+assert(deleted and inserted == deleted + 1 and inserted_base == base, contents())
+assert(select(2, diff_row("1 1", "local M = {}")) == base)
+assert(select(2, diff_row("2  ", "local unused = true")) == base)
+assert(select(2, diff_row("8 7", "function M.one() return 1 end")) == base)
+local unchanged, wide = diff_row("10  9", context)
+assert(wide == base + 2 and select(2, diff_row("   12", fixture[12])) == wide)
+assert(vim.fn.getline(unchanged - 1):find("@@ -10,5 +9,6 @@", 1, true))
+assert(contents():find("@@ -1,8 +1,7 @@", 1, true))
+assert(highlight(deleted, "DifftRemovedLine") and highlight(inserted, "DifftAddedLine"))
+assert(not highlight(unchanged, "DifftRemovedLine") and not highlight(unchanged, "DifftAddedLine"))
+assert(highlight(deleted, "DifftRemoved") == '"?"')
+assert(highlight(inserted, "DifftAdded") == '"!"')
+for _, row in ipairs({ deleted, inserted }) do
+  assert(highlight(row, "@keyword.return.lua") == "return")
+  assert(highlight(row, "@variable.lua") == "name")
+end
+assert(highlight(unchanged, "@number.lua") == "3")
+
+-- An unfolded file reloads its hunks when the log refreshes
+fixture[12] = "function M.seven() return 7 end"
+vim.fn.writefile(fixture, "fixture.lua")
+jj("status")
+wait(function()
+  return diff_row("   12", fixture[12])
+end)
+assert(not contents():find("M.six", 1, true))
+assert(vim.fn.search("@@ -10,5 +9,6 @@", "cw") > 0)
+key("<Tab>")
+assert(not contents():find(context, 1, true) and diff_row("1 1", "local M = {}"))
+key("<Tab>")
+wait(function()
+  return diff_row("   12", fixture[12])
+end)
+
+-- A deleted row opens at its old line and other rows at their new line
+api.nvim_win_set_cursor(0, { diff_row("5  ", removed), 0 })
+key("o")
+wait(function()
+  return vim.fn.expand("%:t") == "fixture.lua"
+end)
+assert(vim.fn.line(".") == 5 and api.nvim_get_current_line() == "end")
+open_fixture()
+api.nvim_win_set_cursor(0, { diff_row("10  9", context), 0 })
+key("o")
+wait(function()
+  return vim.fn.expand("%:t") == "fixture.lua"
+end)
+assert(api.nvim_get_current_line() == context)
+
 jj("config", "set", "--repo", "snapshot.auto-track", "none()")
 vim.fn.mkdir("untracked")
 vim.fn.writefile({ "track me" }, "untracked/file")

@@ -1,4 +1,4 @@
-use super::{DiffStat, FileStatus};
+use super::{DiffStat, FileStatus, SourceLine};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -105,6 +105,14 @@ impl NodeId {
             Child::File(path) | Child::Hunk(path, _) | Child::Line(path, _, _) => Some(path),
         }
     }
+
+    /// For the first line of a hunk, its file node and zero-based hunk ordinal
+    pub fn hunk_start(&self) -> Option<(Self, usize)> {
+        match &self.child {
+            Child::Line(path, hunk, 0) => Some((self.with_child(Child::File(path.clone())), *hunk)),
+            _ => None,
+        }
+    }
 }
 
 pub struct VisibleNode<'a> {
@@ -135,13 +143,10 @@ pub enum NodeContent<'a> {
         new_start: u32,
         new_end: u32,
     },
-    /// A diff line with its source line numbers on each side of the diff;
-    /// a side's number is absent when the line is not on that side, and
-    /// both are absent for markers such as omitted context
+    /// The frontend supplies the line's contents when `text` is absent
     Line {
-        text: &'a str,
-        old_line: Option<u32>,
-        new_line: Option<u32>,
+        source: SourceLine,
+        text: Option<&'a str>,
     },
     Divider,
     Info(&'a str),

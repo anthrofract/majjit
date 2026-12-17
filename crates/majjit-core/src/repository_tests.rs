@@ -55,6 +55,7 @@ fn session(repo: &Path) -> Result<Session> {
         repo.to_str().unwrap(),
         repo.parent().unwrap().to_path_buf(),
         "::@".into(),
+        Default::default(),
     )
 }
 
@@ -474,7 +475,7 @@ fn file_picker_and_diff_keep_literal_quotes_and_backslashes() -> Result<()> {
         dispatch(&mut s, Command::MoveIn)?;
         dispatch(&mut s, Command::MoveIn)?;
         assert!(s.visible_nodes().any(|node| matches!(node.content,
-            crate::NodeContent::Line { text, old_line: None, new_line: Some(1) } if text.contains("contents"))));
+            crate::NodeContent::Line { text: Some(text), source: crate::SourceLine { old_line: None, new_line: Some(1) } } if text.contains("contents"))));
         Ok(())
     })
 }
@@ -510,6 +511,7 @@ fn file_revsets_resolve_from_the_workspace_root() -> Result<()> {
             repo.to_str().unwrap(),
             repo.parent().unwrap().to_path_buf(),
             r#"files("notes.txt")"#.into(),
+            Default::default(),
         )?;
         assert!(
             s.visible_nodes()

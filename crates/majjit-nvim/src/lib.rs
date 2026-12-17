@@ -2,7 +2,7 @@ mod effects;
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, DiffLine, NodeId, OperationMonitor, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, DiffLine, NodeId, NodeKind, OperationMonitor, Request, Worker, WorkerEvent,
     command::{Command, ViewMode},
     command_tree::{CommandTree, Key},
     prompt::{Answer, PromptKind},
@@ -10,6 +10,7 @@ use majjit_core::{
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, UserData, UserDataMethods};
 use nvim_oxi::libuv::AsyncHandle;
+use std::collections::HashMap;
 use text::Highlights;
 
 struct View {
@@ -17,6 +18,7 @@ struct View {
     operations: OperationMonitor,
     highlights: Highlights,
     rows: Vec<(usize, NodeId)>,
+    diffs: HashMap<NodeId, Table>,
     tree: CommandTree,
     help: bool,
 }
@@ -126,13 +128,38 @@ impl View {
             update.set("repository", session.repository())?;
             update.set("revset", session.revset())?;
             self.rows.clear();
-            let mut row = 3; // Header and blank line precede the first node
+            const FIRST_NODE: usize = 3; // Header and blank line precede the first node
+            self.diffs.retain(|id, _| session.contains_commit(id));
+            let mut files = Vec::new();
+            let mut hunks = Vec::new();
+            let mut row = FIRST_NODE;
             let lines = render::log(session.visible_nodes()).flat_map(|(id, lines)| {
+                if id.kind() == NodeKind::File {
+                    files.push(self.rows.len());
+                } else if let Some((file, index)) = id.hunk_start() {
+                    hunks.push((row - FIRST_NODE + 1, file, index));
+                }
                 self.rows.push((row, id));
                 row += lines.len();
                 lines
             });
-            update.set("log", self.highlights.text(lua, lines)?)?;
+            let log = self.highlights.text(lua, lines)?;
+            let visible = lua.create_table_with_capacity(files.len(), 0)?;
+            for index in files {
+                visible.raw_push(effects::diff_file(
+                    lua,
+                    &mut self.diffs,
+                    &self.rows[index].1,
+                )?)?;
+            }
+            let displayed = lua.create_table_with_capacity(0, hunks.len())?;
+            for (row, file, index) in hunks {
+                let cached = self.diffs[&file].get::<Table>("hunks")?;
+                displayed.raw_set(row, cached.raw_get::<Table>(index + 1)?)?;
+            }
+            log.set("files", visible)?;
+            log.set("hunks", displayed)?;
+            update.set("log", log)?;
         }
         if changes.selection_changed
             && let Some((row, _)) = self
@@ -307,6 +334,10 @@ impl UserData for View {
                     WorkerEvent::Progress { finished, running } => {
                         progress = Some((finished, running))
                     }
+                    WorkerEvent::LoadDiff(file, reply) => {
+                        let data = effects::diff_file(lua, &mut view.diffs, &file)?;
+                        return effects::load_diff(lua, data, reply).map(Some);
+                    }
                     WorkerEvent::OpenFile(file, reply) => {
                         return effects::file(lua, file, reply).map(Some);
                     }
@@ -354,13 +385,14 @@ fn majjit() -> Result<()> {
         };
         let operations =
             OperationMonitor::start_with_wake(&root, wake.clone()).map_err(Error::runtime)?;
-        let worker = Worker::start_with_wake(root, cwd.into(), DEFAULT_REVSET.into(), wake)
+        let worker = Worker::start_with_wake(root, cwd.into(), DEFAULT_REVSET.into(), true, wake)
             .map_err(Error::runtime)?;
         Ok(View {
             worker,
             operations,
             highlights: Highlights::default(),
             rows: Vec::new(),
+            diffs: HashMap::new(),
             tree: CommandTree::new(),
             help: false,
         })
@@ -373,7 +405,13 @@ fn majjit() -> Result<()> {
         .load(include_str!("terminal.lua"))
         .set_name("@majjit/terminal.lua")
         .eval()?;
-    let module: Table = ui.get::<Function>("init")?.call((start, panel, run))?;
+    let diffs: Function = lua
+        .load(include_str!("diffs.lua"))
+        .set_name("@majjit/diffs.lua")
+        .eval()?;
+    let module: Table = ui
+        .get::<Function>("init")?
+        .call((start, panel, run, diffs))?;
     lua.globals()
         .get::<Table>("package")?
         .get::<Table>("loaded")?

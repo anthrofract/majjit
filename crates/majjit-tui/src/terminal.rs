@@ -75,6 +75,9 @@ impl Terminal {
                     reply.send(self.with_suspended(|| Self::run_jj(&effect))?)?;
                     redraw = true;
                 }
+                Some(WorkerEvent::LoadDiff(..)) => {
+                    unreachable!("the terminal worker loads diffs with jj")
+                }
                 None => {}
             }
             if let Some(tui) = &mut tui

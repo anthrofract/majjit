@@ -1,5 +1,6 @@
 use crate::{
-    CommandOutput, CommandResult, FileToOpen, JjEffect, Session, command::Command, prompt::Answer,
+    CommandOutput, CommandResult, FileToOpen, JjEffect, NodeId, Session, SourceLine,
+    command::Command, log_tree::DiffLoader, prompt::Answer,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use crossbeam_channel::{
@@ -30,6 +31,11 @@ pub enum WorkerEvent {
     },
     OpenFile(FileToOpen, Reply<()>),
     RunJj(Arc<JjEffect>, Reply<CommandResult>),
+    /// Only when started with `frontend_diffs`: reply with the hunks of the file
+    /// node, each listing its rows in display order. The frontend keeps the
+    /// contents; each hunk's rows follow the line node marked by
+    /// [`NodeId::hunk_start`].
+    LoadDiff(NodeId, Reply<Vec<Vec<SourceLine>>>),
 }
 
 /// Send the outcome once, or drop the reply to cancel the effect
@@ -64,34 +70,53 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(repository: String, caller_cwd: PathBuf, revset: String) -> Result<Self> {
-        Self::start_with_wake(repository, caller_cwd, revset, || {})
+        Self::start_with_wake(repository, caller_cwd, revset, false, || {})
     }
 
+    /// With `frontend_diffs`, file diffs come from [`WorkerEvent::LoadDiff`] instead of `jj diff`
     pub fn start_with_wake(
         repository: String,
         caller_cwd: PathBuf,
         revset: String,
+        frontend_diffs: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::spawn(wake, move || Session::new(&repository, caller_cwd, revset))
+        Self::spawn(wake, frontend_diffs, move |diff_loader| {
+            Session::new(&repository, caller_cwd, revset, diff_loader)
+        })
     }
 
     fn spawn(
         wake: impl Fn() + Send + Sync + 'static,
-        init: impl FnOnce() -> Result<Session> + Send + 'static,
+        frontend_diffs: bool,
+        init: impl FnOnce(DiffLoader) -> Result<Session> + Send + 'static,
     ) -> Result<Self> {
         let (requests, jobs) = unbounded();
         let requests = Arc::new(requests);
         let (events_tx, events) = unbounded();
-        let worker_thread = WorkerThread {
+        let worker_thread = Arc::new(WorkerThread {
             jobs,
             events: events_tx,
             frontend: Arc::downgrade(&requests),
             wake: Arc::new(wake),
+        });
+        let diff_loader: DiffLoader = if frontend_diffs {
+            // Sessions hold only a weak reference since queued jobs own sessions
+            let worker_thread = Arc::downgrade(&worker_thread);
+            Some(Arc::new(move |file: NodeId| {
+                let path = file.file_path().unwrap_or_default().to_owned();
+                worker_thread
+                    .upgrade()
+                    .ok_or_else(|| anyhow!("Worker stopped"))?
+                    .ask(|reply| WorkerEvent::LoadDiff(file, reply))?
+                    .ok_or_else(|| anyhow!("Cancelled loading the diff of {path}"))
+            }))
+        } else {
+            None
         };
         thread::Builder::new()
             .name("majjit-worker".into())
-            .spawn(move || worker_thread.run(init()))?;
+            .spawn(move || worker_thread.run(init(diff_loader)))?;
         Ok(Self {
             requests,
             events,
@@ -149,7 +174,7 @@ impl Worker {
 
 #[cfg(feature = "test-fixtures")]
 pub fn fixture() -> Result<Worker> {
-    Worker::spawn(|| {}, crate::model::fixture)
+    Worker::spawn(|| {}, false, |_| crate::model::fixture())
 }
 
 struct WorkerThread {
@@ -160,7 +185,7 @@ struct WorkerThread {
 }
 
 impl WorkerThread {
-    fn run(self, initial: Result<Session>) {
+    fn run(&self, initial: Result<Session>) {
         let mut session = match initial {
             Ok(session) => Box::new(session),
             Err(err) => {
@@ -247,7 +272,8 @@ mod tests {
         let (release, blocked) = bounded(0);
         let worker = Worker::spawn(
             || {},
-            move || {
+            false,
+            move |_| {
                 started.send(())?;
                 blocked.recv()?;
                 crate::model::fixture()
@@ -275,7 +301,8 @@ mod tests {
                 wakes_clone.fetch_add(1, Ordering::SeqCst);
                 let _ = tx.try_send(());
             },
-            crate::model::fixture,
+            false,
+            |_| crate::model::fixture(),
         )?;
         rx.recv_timeout(Duration::from_secs(5))?;
         assert!(matches!(worker.try_recv()?, Some(WorkerEvent::Ready)));
