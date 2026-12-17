@@ -1,4 +1,4 @@
-use anstyle::{Color, Effects, Style};
+use anstyle::{AnsiColor, Color, Effects, Style};
 use mlua::{Function, Lua, Result, String as LuaString, Table, Value};
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -11,6 +11,14 @@ pub(super) struct Highlights(HashMap<Style, LuaString>);
 
 impl Highlights {
     pub(super) fn restore(&self, lua: &Lua) -> Result<()> {
+        define(lua, "MajjitSelected", Style::new().bold())?;
+        for (name, color) in [
+            ("MajjitLabel", AnsiColor::Blue),
+            ("MajjitValue", AnsiColor::Green),
+            ("MajjitWarning", AnsiColor::BrightRed),
+        ] {
+            define(lua, name, color.on_default())?;
+        }
         for (&style, name) in &self.0 {
             define(lua, name, style)?;
         }
@@ -57,7 +65,7 @@ impl Highlights {
     }
 }
 
-fn define(lua: &Lua, name: &LuaString, style: Style) -> Result<()> {
+fn define(lua: &Lua, name: impl mlua::IntoLua, style: Style) -> Result<()> {
     let vim: Table = lua.globals().get("vim")?;
     let set_hl: Function = vim.get::<Table>("api")?.get("nvim_set_hl")?;
     let globals: Table = vim.get("g")?;
@@ -103,6 +111,7 @@ fn define(lua: &Lua, name: &LuaString, style: Style) -> Result<()> {
     }
     for (effect, key) in [
         (Effects::BOLD, "bold"),
+        (Effects::DIMMED, "dim"),
         (Effects::ITALIC, "italic"),
         (Effects::UNDERLINE, "underline"),
         (Effects::INVERT, "reverse"),

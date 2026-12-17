@@ -1,15 +1,17 @@
 local api = vim.api
 local ns = api.nvim_create_namespace("majjit")
 local cursor_ns = api.nvim_create_namespace("majjit-cursor")
+local first_node = 3
 local views = {}
 
-local function draw(buf, text)
+local function draw(buf, text, start, stop)
+  start, stop = start or 0, stop or -1
+  api.nvim_buf_clear_namespace(buf, ns, start, stop)
   vim.bo[buf].modifiable = true
-  api.nvim_buf_set_lines(buf, 0, -1, false, text.lines)
+  api.nvim_buf_set_lines(buf, start, stop, false, text.lines)
   vim.bo[buf].modifiable = false
-  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, mark in ipairs(text.marks) do
-    api.nvim_buf_set_extmark(buf, ns, mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
+    api.nvim_buf_set_extmark(buf, ns, start + mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
   end
 end
 
@@ -50,8 +52,42 @@ local function open_diff(diff)
   difft.open(diff.change, { file = diff.path })
 end
 
-local function open(view, panel_factory, run)
+local function draw_header(buf, repository, revset, ignore_immutable)
+  local line, marks = "", {}
+  local function append(text, group)
+    marks[#marks + 1] = { 0, #line, #line + #text, group }
+    line = line .. text
+  end
+  append("repository: ", "MajjitLabel")
+  append(repository, "MajjitValue")
+  append("  revset: ", "MajjitLabel")
+  append(revset, "MajjitValue")
+  if ignore_immutable then
+    append("  --ignore-immutable", "MajjitWarning")
+  end
+  draw(buf, { lines = { line, "" }, marks = marks }, 0, first_node - 1)
+end
+
+local function open(start, panel_factory, run)
   local previous = api.nvim_get_current_buf()
+  if views[previous] then
+    return
+  end
+  for buf in pairs(views) do
+    local existing = vim.fn.bufwinid(buf)
+    if existing ~= -1 then
+      api.nvim_set_current_win(existing)
+      return
+    end
+  end
+
+  local cwd = vim.fn.getcwd()
+  local root = vim.fs.root(cwd, ".jj")
+  if not root then
+    vim.notify("Not in a jj workspace", vim.log.levels.ERROR)
+    return
+  end
+  local view = start(root, cwd)
   local buf = api.nvim_create_buf(false, true)
   local win = api.nvim_get_current_win()
   local panel, scroll, resize = panel_factory(draw)
@@ -59,10 +95,20 @@ local function open(view, panel_factory, run)
   local mapped = {}
   local cleanup
   local pending
+  local repository, revset, ignore_immutable
   local apply
 
+  local function cursor_row(target)
+    local row = api.nvim_win_get_cursor(target)[1]
+    if row < first_node and api.nvim_buf_line_count(buf) >= first_node then
+      api.nvim_win_set_cursor(target, { first_node, 0 })
+      return first_node
+    end
+    return row
+  end
+
   local function highlight_node(target)
-    local first, after = view:node_range(api.nvim_win_get_cursor(target)[1], 0)
+    local first, after = view:node_range(cursor_row(target), 0)
     if not first then
       api.nvim_buf_clear_namespace(buf, cursor_ns, 0, -1)
       return
@@ -70,7 +116,7 @@ local function open(view, panel_factory, run)
     api.nvim_buf_set_extmark(buf, cursor_ns, first - 1, 0, {
       id = 1,
       end_row = after and after - 1 or api.nvim_buf_line_count(buf),
-      hl_group = "CursorLine",
+      hl_group = { "CursorLine", "MajjitSelected" },
       hl_eol = true,
       priority = 1,
     })
@@ -88,7 +134,7 @@ local function open(view, panel_factory, run)
   local function map(key)
     vim.keymap.set("n", key, function()
       begin_command()
-      apply(view:key(vim.fn.line("."), key))
+      apply(view:key(cursor_row(win), key))
     end, opts)
   end
 
@@ -112,24 +158,29 @@ local function open(view, panel_factory, run)
     if not update then
       return
     end
+    if update.repository and not repository then
+      local path = vim.fn.fnamemodify(update.repository, ":~")
+      local name = "majjit://" .. path
+      if vim.fn.bufexists(name) == 0 then
+        api.nvim_buf_set_name(buf, name)
+      end
+      repository = vim.fn.strtrans(path)
+    end
+    if update.revset then
+      revset = vim.fn.strtrans(update.revset)
+    end
+    if update.ignore_immutable ~= nil and (update.log or ignore_immutable ~= update.ignore_immutable) then
+      ignore_immutable = update.ignore_immutable
+      draw_header(buf, repository, revset, ignore_immutable)
+    end
     if update.log then
-      draw(buf, update.log)
+      draw(buf, update.log, first_node - 1)
     end
     if update.cursor then
       api.nvim_win_set_cursor(win, { update.cursor, 0 })
     end
     if update.log or update.cursor then
       highlight_node(win)
-    end
-    if update.ignore_immutable ~= nil then
-      local warning = api.nvim_create_namespace("majjit-warning")
-      api.nvim_buf_clear_namespace(buf, warning, 0, -1)
-      if update.ignore_immutable then
-        api.nvim_buf_set_extmark(buf, warning, 0, 0, {
-          virt_text = { { "--ignore-immutable", "WarningMsg" } },
-          virt_text_pos = "right_align",
-        })
-      end
     end
     bindings()
     panel(update.panel, win)
@@ -213,6 +264,7 @@ local function open(view, panel_factory, run)
     end,
   })
   local resize_id = api.nvim_create_autocmd({ "VimResized", "WinResized" }, { callback = resize })
+  view:recolor()
   local colors = api.nvim_create_autocmd("ColorScheme", {
     callback = function()
       view:recolor()
@@ -239,21 +291,23 @@ local function open(view, panel_factory, run)
     map(key)
   end
   bindings()
-  for _, key in ipairs({ "<RightMouse>", "<2-RightMouse>", "<3-RightMouse>", "<4-RightMouse>" }) do
+  for _, key in ipairs({ "<RightMouse>", "<2-RightMouse>", "<3-RightMouse>", "<4-RightMouse>", "<2-LeftMouse>" }) do
     vim.keymap.set("n", key, function()
       local mouse = vim.fn.getmousepos()
       if mouse.line == 0 or api.nvim_win_get_buf(mouse.winid) ~= buf then
         return key
       end
-      return "<LeftMouse><Tab>"
+      if mouse.line < first_node then
+        return ""
+      end
+      -- The first left click already positioned the cursor and may have scrolled the log
+      return key == "<2-LeftMouse>" and "<Tab>" or "<LeftMouse><Tab>"
     end, { buffer = buf, expr = true, remap = true })
   end
-  -- The first click already positioned the cursor and may have scrolled the log
-  vim.keymap.set("n", "<2-LeftMouse>", "<Tab>", { buffer = buf, remap = true })
   for key, delta in pairs({ j = 1, k = -1, ["<Down>"] = 1, ["<Up>"] = -1 }) do
     vim.keymap.set("n", key, function()
       begin_command()
-      local row = view:node_range(vim.fn.line("."), delta * vim.v.count1)
+      local row = view:node_range(cursor_row(win), delta * vim.v.count1)
       if row then
         api.nvim_win_set_cursor(win, { row, 0 })
       end
@@ -286,7 +340,7 @@ end
 local function init(start, panel_factory, run)
   return {
     open = function()
-      open(start(vim.fn.getcwd()), panel_factory, run)
+      open(start, panel_factory, run)
     end,
   }
 end

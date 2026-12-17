@@ -122,6 +122,8 @@ impl View {
         let changes = session.take_changes();
         let update = lua.create_table()?;
         if changes.log_changed {
+            update.set("repository", session.repository())?;
+            update.set("revset", session.revset())?;
             self.rows.clear();
             let nodes = session.visible_nodes().map(|mut node| {
                 if node.id.kind() == NodeKind::File {
@@ -129,7 +131,7 @@ impl View {
                 }
                 node
             });
-            let mut row = 1;
+            let mut row = 3; // Header and blank line precede the first node
             let lines = render::log(nodes).flat_map(|(id, lines)| {
                 self.rows.push((row, id));
                 row += lines.len();
@@ -337,14 +339,14 @@ fn majjit() -> Result<()> {
     // Share one libuv handle for the lifetime of the module, not one per buffer
     let wake: Function = ui.get("wake")?;
     let handle = AsyncHandle::new(move || wake.call::<()>(())).map_err(Error::runtime)?;
-    let start = lua.create_function(move |_, cwd: String| {
+    let start = lua.create_function(move |_, (root, cwd): (String, String)| {
         let handle = handle.clone();
         let wake = move || {
             let _ = handle.send();
         };
         let operations =
-            OperationMonitor::start_with_wake(&cwd, wake.clone()).map_err(Error::runtime)?;
-        let worker = Worker::start_with_wake(".".into(), cwd.into(), DEFAULT_REVSET.into(), wake)
+            OperationMonitor::start_with_wake(&root, wake.clone()).map_err(Error::runtime)?;
+        let worker = Worker::start_with_wake(root, cwd.into(), DEFAULT_REVSET.into(), wake)
             .map_err(Error::runtime)?;
         Ok(View {
             worker,
