@@ -1,7 +1,10 @@
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, NodeId, NodeKind, Request, Worker, WorkerEvent, command::Command, render,
+    DEFAULT_REVSET, NodeId, NodeKind, Request, Worker, WorkerEvent,
+    command::Command,
+    command_tree::{CommandTree, CommandTreeNodeChildren, Key},
+    render,
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, UserData, UserDataMethods};
 use nvim_oxi::libuv::AsyncHandle;
@@ -10,6 +13,36 @@ use text::text;
 struct View {
     worker: Worker,
     rows: Vec<(usize, NodeId)>,
+    tree: CommandTree,
+    help: bool,
+}
+
+fn menu(lua: &Lua, children: &CommandTreeNodeChildren, root: bool) -> Result<Table> {
+    let mut lines = Vec::new();
+    for (heading, entries) in render::help_groups(children) {
+        lines.push(render::help_entry(heading, ""));
+        lines.extend(entries);
+    }
+    if root {
+        for (key, label) in [
+            ("Tab", "Toggle files"),
+            ("l", "Move in"),
+            ("h", "Fold parent"),
+            ("H", "Select parent"),
+            ("@", "Working copy"),
+            ("BS", "Refresh"),
+            ("I", "Toggle --ignore-immutable"),
+            ("Esc", "Clear or reset"),
+            ("Ctrl-b/f", "Scroll output"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ] {
+            lines.push(render::help_entry(key, label));
+        }
+    }
+    let panel = text(lua, lines)?;
+    panel.set("menu", true)?;
+    Ok(panel)
 }
 
 impl View {
@@ -41,6 +74,19 @@ impl View {
         {
             update.set("cursor", *row)?;
         }
+        if changes.cleared {
+            self.tree.clear();
+            self.help = false;
+        }
+        if let Some(info) = session.info() {
+            update.set("panel", text(lua, render::info(info))?)?;
+        } else if self.help || self.tree.is_pending() {
+            update.set(
+                "panel",
+                menu(lua, self.tree.current_children(), !self.tree.is_pending())?,
+            )?;
+        }
+        update.set("ignore_immutable", session.ignore_immutable())?;
         Ok(update)
     }
 
@@ -49,18 +95,54 @@ impl View {
             return Ok(None);
         };
         let end = self.rows.partition_point(|(start, _)| *start <= row);
-        let Some((_, node)) = self.rows[..end].last() else {
-            return Ok(None);
-        };
+        let node = self.rows[..end].last().map(|(_, node)| node);
         let command = match key.as_str() {
-            "l" if node.kind() == NodeKind::Commit => Command::MoveIn,
-            "<Tab>" if node.kind() == NodeKind::Commit => Command::ToggleLogListFold,
-            "h" => Command::MoveOut,
+            "l" | "<Right>" | "<Tab>" if node.is_none_or(|id| id.kind() != NodeKind::Commit) => {
+                return Ok(None);
+            }
+            "l" | "<Right>" => Command::MoveIn,
+            "<Tab>" => Command::ToggleLogListFold,
+            "h" | "<Left>" => Command::MoveOut,
             "H" | "<S-Left>" => Command::SelectParentNode,
             "@" => Command::SelectCurrentWorkingCopy,
-            _ => return Ok(None),
+            "I" => Command::ToggleIgnoreImmutable,
+            "<BS>" => Command::Refresh,
+            "<Esc>"
+                if self.help
+                    || self.tree.is_pending()
+                    || session.info().is_some()
+                    || session.prompt().is_some() =>
+            {
+                session.clear();
+                return self.sync(lua).map(Some);
+            }
+            "<Esc>" => Command::ResetLogView,
+            "?" => {
+                session.dismiss_info();
+                self.help = true;
+                return self.sync(lua).map(Some);
+            }
+            _ => {
+                let key = if key == "<CR>" {
+                    Key::Enter
+                } else {
+                    Key::Char(key.chars().next().unwrap())
+                };
+                let Some(binding) = self.tree.press(key) else {
+                    return Ok(None);
+                };
+                self.help = false;
+                session.dismiss_info();
+                let Some(command) = binding.action else {
+                    return self.sync(lua).map(Some);
+                };
+                command
+            }
         };
-        if !session.select(node.clone()) {
+        if let Some(node) = node
+            && session.selected() != Some(node)
+            && !session.select(node.clone())
+        {
             return Ok(None);
         }
         if session.is_local(&command) {
@@ -81,14 +163,36 @@ impl UserData for View {
             view.take::<View>()?;
             Ok(())
         });
+        methods.add_method("bindings", |_, view, ()| {
+            let children = view.tree.current_children();
+            Ok(children
+                .help_groups()
+                .flat_map(|(_, entries)| {
+                    entries.iter().map(|entry| match entry.key {
+                        Key::Enter => "<CR>".to_owned(),
+                        Key::Char(c) => c.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>())
+        });
         methods.add_method_mut("key", |lua, view, args| view.key(lua, args));
         methods.add_method_mut("poll", |lua, view, ()| {
+            let mut progress = None;
             while let Some(event) = view.worker.try_recv().map_err(Error::runtime)? {
-                if let WorkerEvent::Ready = event {
-                    return view.sync(lua).map(Some);
+                match event {
+                    WorkerEvent::Ready => return view.sync(lua).map(Some),
+                    WorkerEvent::Progress { finished, running } => {
+                        progress = Some((finished, running))
+                    }
+                    WorkerEvent::OpenFile(..) | WorkerEvent::RunJj(..) => {}
                 }
             }
-            Ok(None)
+            let Some((finished, running)) = progress else {
+                return Ok(None);
+            };
+            let update = lua.create_table()?;
+            update.set("panel", text(lua, render::progress(&finished, &running))?)?;
+            Ok(Some(update))
         });
     }
 }
@@ -113,9 +217,15 @@ fn majjit() -> Result<()> {
         Ok(View {
             worker,
             rows: Vec::new(),
+            tree: CommandTree::new(),
+            help: false,
         })
     })?;
-    let module: Table = ui.get::<Function>("init")?.call(start)?;
+    let panel: Function = lua
+        .load(include_str!("panel.lua"))
+        .set_name("@majjit/panel.lua")
+        .eval()?;
+    let module: Table = ui.get::<Function>("init")?.call((start, panel))?;
     lua.globals()
         .get::<Table>("package")?
         .get::<Table>("loaded")?
