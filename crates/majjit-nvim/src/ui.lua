@@ -70,6 +70,23 @@ local function open(view, panel_factory)
     end
     bindings()
     panel(update.panel)
+    local prompt = update.prompt
+    if prompt then
+      local function answer(value, index)
+        if views[buf] then
+          view:answer(value, index)
+        end
+      end
+      if prompt.items then
+        vim.ui.select(prompt.items, { prompt = prompt.title }, function(_, index)
+          answer(nil, index)
+        end)
+      else
+        vim.ui.input({ prompt = prompt.title .. ": ", default = prompt.initial }, function(value)
+          answer(value)
+        end)
+      end
+    end
   end
 
   views[buf] = function()

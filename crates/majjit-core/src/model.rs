@@ -436,12 +436,8 @@ impl Session {
         allow_custom: bool,
         on_submit: impl FnOnce(&mut Session, String) -> Result<()> + Send + 'static,
     ) {
-        if candidates.is_empty() {
-            if allow_custom {
-                self.start_text_prompt(title, "", on_submit);
-            } else {
-                self.show_message(format!("No matches for {title}"));
-            }
+        if candidates.is_empty() && !allow_custom {
+            self.show_message(format!("No matches for {title}"));
             return;
         }
         candidates.sort_by(|a, b| a.display.cmp(&b.display));

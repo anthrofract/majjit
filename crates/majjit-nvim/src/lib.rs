@@ -1,9 +1,10 @@
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, NodeId, NodeKind, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, Info, NodeId, NodeKind, Request, Worker, WorkerEvent,
     command::Command,
     command_tree::{CommandTree, CommandTreeNodeChildren, Key},
+    prompt::{Answer, PromptKind},
     render,
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, UserData, UserDataMethods};
@@ -78,7 +79,27 @@ impl View {
             self.tree.clear();
             self.help = false;
         }
-        if let Some(info) = session.info() {
+        if let Some(prompt) = session.prompt() {
+            let input = lua.create_table()?;
+            input.set("title", prompt.title)?;
+            match &prompt.kind {
+                PromptKind::Text { initial } => input.set("initial", initial.as_str())?,
+                PromptKind::Select { candidates, .. } if candidates.is_empty() => {
+                    let message = Info::Message(format!("No matches for {}", prompt.title));
+                    session.clear();
+                    self.tree.clear();
+                    update.set("panel", text(lua, render::info(&message))?)?;
+                    return Ok(update);
+                }
+                PromptKind::Select { candidates, .. } => {
+                    input.set(
+                        "items",
+                        lua.create_sequence_from(candidates.iter().map(|c| c.display.as_str()))?,
+                    )?;
+                }
+            }
+            update.set("prompt", input)?;
+        } else if let Some(info) = session.info() {
             update.set("panel", text(lua, render::info(info))?)?;
         } else if self.help || self.tree.is_pending() {
             update.set(
@@ -94,6 +115,9 @@ impl View {
         let Some(session) = self.worker.session_mut() else {
             return Ok(None);
         };
+        if session.prompt().is_some() {
+            return Ok(None);
+        }
         let end = self.rows.partition_point(|(start, _)| *start <= row);
         let node = self.rows[..end].last().map(|(_, node)| node);
         let command = match key.as_str() {
@@ -107,12 +131,7 @@ impl View {
             "@" => Command::SelectCurrentWorkingCopy,
             "I" => Command::ToggleIgnoreImmutable,
             "<BS>" => Command::Refresh,
-            "<Esc>"
-                if self.help
-                    || self.tree.is_pending()
-                    || session.info().is_some()
-                    || session.prompt().is_some() =>
-            {
+            "<Esc>" if self.help || self.tree.is_pending() || session.info().is_some() => {
                 session.clear();
                 return self.sync(lua).map(Some);
             }
@@ -176,6 +195,17 @@ impl UserData for View {
                 .collect::<Vec<_>>())
         });
         methods.add_method_mut("key", |lua, view, args| view.key(lua, args));
+        methods.add_method_mut(
+            "answer",
+            |_, view, (value, index): (Option<String>, Option<usize>)| {
+                let answer = index
+                    .map(|i| Answer::Choice(i - 1))
+                    .or_else(|| value.map(Answer::Text));
+                view.worker
+                    .submit(Request::SubmitPrompt(answer))
+                    .map_err(Error::runtime)
+            },
+        );
         methods.add_method_mut("poll", |lua, view, ()| {
             let mut progress = None;
             while let Some(event) = view.worker.try_recv().map_err(Error::runtime)? {
