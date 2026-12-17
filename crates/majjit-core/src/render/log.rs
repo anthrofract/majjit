@@ -12,7 +12,7 @@ pub fn log<'a>(
 ) -> impl Iterator<Item = (NodeId, Vec<StyledString>)> {
     let mut renderer = LogRenderer::default();
     nodes.into_iter().map(move |node| {
-        let lines = renderer.render(node.folded == Some(false), node.content);
+        let lines = renderer.render(node.folded, node.content);
         (node.id, lines)
     })
 }
@@ -26,7 +26,7 @@ struct LogRenderer {
 }
 
 impl LogRenderer {
-    fn render(&mut self, unfolded: bool, content: NodeContent) -> Vec<StyledString> {
+    fn render(&mut self, folded: Option<bool>, content: NodeContent) -> Vec<StyledString> {
         match content {
             NodeContent::Commit {
                 gutter,
@@ -43,7 +43,7 @@ impl LogRenderer {
                 let mut line1 = StyledStringBuilder::from(gutter);
                 line1.push_style(Style::new());
                 line1.push_text(" ");
-                push_fold(&mut line1, unfolded);
+                push_fold(&mut line1, folded);
                 line1.push_str(ansi(header).as_str());
                 let mut lines = Vec::with_capacity(3);
                 lines.push(line1.build());
@@ -56,7 +56,7 @@ impl LogRenderer {
                     line2.push_str(ansi(description).as_str());
                     lines.push(line2.build());
                 }
-                if unfolded && files != 0 {
+                if folded == Some(false) && files != 0 {
                     let mut line = self.indent();
                     line.push_style(AnsiColor::BrightWhite.on_default());
                     push_fmt(&mut line, &mut self.scratch, format_args!("  ~{files}"));
@@ -78,7 +78,7 @@ impl LogRenderer {
                     FileStatus::Copied => "copied   ",
                 };
                 let mut line = self.indent();
-                push_fold(&mut line, unfolded);
+                push_fold(&mut line, folded);
                 line.push_style(AnsiColor::BrightBlue.on_default());
                 line.push_text(status);
                 push_plain(&mut line, display_path);
@@ -106,7 +106,7 @@ impl LogRenderer {
                     new_end - new_start + 1
                 };
                 let mut line = self.indent();
-                push_fold(&mut line, unfolded);
+                push_fold(&mut line, folded);
                 line.push_style(AnsiColor::Magenta.on_default());
                 push_fmt(
                     &mut line,
@@ -189,9 +189,13 @@ fn push_detabbed(line: &mut StyledStringBuilder, text: &str) {
 }
 
 /// Pushes the fold symbol and the plain space after it
-fn push_fold(line: &mut StyledStringBuilder, unfolded: bool) {
+fn push_fold(line: &mut StyledStringBuilder, folded: Option<bool>) {
     line.push_style(AnsiColor::BrightBlack.on_default());
-    line.push_text(if unfolded { "▾" } else { "▸" });
+    line.push_text(match folded {
+        Some(true) => "▸",
+        Some(false) => "▾",
+        None => " ",
+    });
     line.push_style(Style::new());
     line.push_text(" ");
 }

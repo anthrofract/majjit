@@ -10,20 +10,29 @@ local function draw(buf, text)
   for _, mark in ipairs(text.marks) do
     api.nvim_buf_set_extmark(buf, ns, mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
   end
+end
+
+local function apply(buf, update)
+  if not update then
+    return
+  end
+  if update.log then
+    draw(buf, update.log)
+  end
   local win = vim.fn.bufwinid(buf)
-  if text.cursor and win ~= -1 then
-    api.nvim_win_set_cursor(win, { text.cursor, 0 })
+  if update.cursor and win ~= -1 then
+    api.nvim_win_set_cursor(win, { update.cursor, 0 })
   end
 end
 
 local function wake()
   for buf, view in pairs(views) do
-    local ok, log = pcall(view.poll, view)
+    local ok, update = pcall(view.poll, view)
     if not ok then
       api.nvim_buf_delete(buf, { force = true })
-      vim.notify(tostring(log), vim.log.levels.ERROR)
-    elseif log then
-      draw(buf, log)
+      vim.notify(tostring(update), vim.log.levels.ERROR)
+    else
+      apply(buf, update)
     end
   end
 end
@@ -45,6 +54,11 @@ local function init(start)
     vim.bo[buf].bufhidden = "wipe"
     vim.bo[buf].modifiable = false
     vim.bo[buf].filetype = "majjit"
+    for _, key in ipairs({ "l", "h", "H", "<S-Left>", "<Tab>", "@" }) do
+      vim.keymap.set("n", key, function()
+        apply(buf, view:key(vim.fn.line("."), key))
+      end, { buffer = buf, nowait = true })
+    end
     vim.keymap.set("n", "q", function()
       if api.nvim_buf_is_valid(previous) then
         api.nvim_set_current_buf(previous)
