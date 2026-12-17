@@ -58,7 +58,7 @@ impl LogRenderer {
                 }
                 if folded == Some(false) && files != 0 {
                     let mut line = self.indent();
-                    line.push_style(AnsiColor::BrightWhite.on_default());
+                    line.push_style(AnsiColor::White.on_default());
                     push_fmt(&mut line, &mut self.scratch, format_args!("  ~{files}"));
                     push_stat(&mut line, &mut self.scratch, stat, true);
                     lines.push(line.build());
