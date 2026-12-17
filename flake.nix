@@ -27,6 +27,40 @@
             "--bin"
             "majjit"
           ];
+          cargoTestFlags = [
+            "--workspace"
+            "--exclude"
+            "majjit-nvim"
+          ];
+        };
+
+      mkMajjitNvim =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "majjit-nvim";
+          version = "0.1.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeCheckInputs = [
+            pkgs.jujutsu
+            pkgs.neovim
+          ];
+          cargoBuildFlags = [
+            "-p"
+            "majjit-nvim"
+          ];
+          cargoTestFlags = [
+            "-p"
+            "majjit-nvim"
+          ];
+          preCheck = ''
+            export HOME=$TMPDIR
+          '';
+          postInstall = ''
+            mkdir -p $out/lua
+            mv $out/lib/libmajjit${pkgs.stdenv.hostPlatform.extensions.sharedLibrary} $out/lua/majjit.so
+            rmdir $out/lib
+          '';
         };
     in
     {
@@ -38,6 +72,7 @@
         {
           default = mkMajjit pkgs;
           majjit = mkMajjit pkgs;
+          majjit-nvim = mkMajjitNvim pkgs;
         }
       );
 

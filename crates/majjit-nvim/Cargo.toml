@@ -1,0 +1,16 @@
+[package]
+name = "majjit-nvim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "majjit"
+crate-type = ["cdylib"]
+
+[dependencies]
+anstyle = "1.0.15"
+majjit-core.workspace = true
+mlua = { version = "0.10", features = ["module"] }
+nvim-oxi = { version = "0.6.0", features = ["neovim-0-11", "libuv", "mlua"] }
+styled-str.workspace = true
