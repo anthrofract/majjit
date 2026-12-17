@@ -52,7 +52,7 @@ local function open_diff(diff)
     return
   end
 
-  difft.open(diff.change, { file = diff.path })
+  difft.open(diff.change, { file = diff.path, line = diff.line, side = diff.side })
 end
 
 local function draw_header(buf, repository, revset, ignore_immutable)

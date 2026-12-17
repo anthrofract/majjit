@@ -2,7 +2,7 @@ mod effects;
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, NodeId, OperationMonitor, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, DiffLine, NodeId, OperationMonitor, Request, Worker, WorkerEvent,
     command::{Command, ViewMode},
     command_tree::{CommandTree, Key},
     prompt::{Answer, PromptKind},
@@ -226,6 +226,14 @@ impl View {
                 let diff = lua.create_table()?;
                 diff.set("change", change_id)?;
                 diff.set("path", node.and_then(NodeId::file_path))?;
+                if let Some(line) = session.selected_diff_line() {
+                    let (number, side) = match line {
+                        DiffLine::Old(n) => (n, "old"),
+                        DiffLine::New(n) => (n, "new"),
+                    };
+                    diff.set("line", number)?;
+                    diff.set("side", side)?;
+                }
                 let update = self.sync(lua)?;
                 update.set("diff", diff)?;
                 return Ok(Some(update));

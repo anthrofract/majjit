@@ -17,6 +17,13 @@ pub(crate) mod fixtures;
 type LogTree = IndexMap<EntryId, CommitOrText>;
 type Files = IndexMap<Arc<str>, FileDiff>;
 
+/// A one-based source line on one side of a diff
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLine {
+    Old(u32),
+    New(u32),
+}
+
 #[derive(Debug, Default)]
 pub struct JjLog {
     log_tree: LogTree,
@@ -178,8 +185,8 @@ impl JjLog {
         }
     }
 
-    /// Best source line number associated with a hunk or diff line node
-    pub fn line_number(&self, id: &NodeId) -> Option<u32> {
+    /// Prefer the new version when both sides have a source line
+    pub fn diff_line(&self, id: &NodeId) -> Option<DiffLine> {
         let CommitOrText::Commit(commit) = self.log_tree.get(&id.entry)? else {
             return None;
         };
@@ -188,8 +195,8 @@ impl JjLog {
             Child::Hunk(path, index) => {
                 let hunk = commit.file_diffs.get(path)?.diff_hunks.get(*index)?;
                 (hunk.new_start != 0)
-                    .then_some(hunk.new_start)
-                    .or((hunk.old_start != 0).then_some(hunk.old_start))
+                    .then_some(DiffLine::New(hunk.new_start))
+                    .or((hunk.old_start != 0).then_some(DiffLine::Old(hunk.old_start)))
             }
             Child::Line(path, hunk, line) => {
                 let line = commit
@@ -202,7 +209,9 @@ impl JjLog {
                 match line {
                     DiffHunkLine::Text {
                         old_line, new_line, ..
-                    } => new_line.or(*old_line),
+                    } => new_line
+                        .map(DiffLine::New)
+                        .or_else(|| old_line.map(DiffLine::Old)),
                     DiffHunkLine::Divider => None,
                 }
             }

@@ -8,7 +8,7 @@ use crate::{
         SetRevsetMode, SignAction, SimplifyParentsMode, SplitDestination, SplitDestinationType,
         SquashMode, ViewMode,
     },
-    log_tree::NodeId,
+    log_tree::{DiffLine, NodeId},
     prompt::Candidate,
     shell_out::{JjCommand, JjEffect, QueuedJjCommand},
 };
@@ -399,7 +399,9 @@ impl Session {
         else {
             return self.invalid_selection();
         };
-        let line = self.selected().and_then(|id| self.jj_log.line_number(id));
+        let line = self.selected_diff_line().map(|line| match line {
+            DiffLine::Old(n) | DiffLine::New(n) => n,
+        });
 
         let file = if commit.current_working_copy {
             FileToOpen::WorkingCopy {

@@ -10,7 +10,7 @@ mod repository_tests;
 mod shell_out;
 mod worker;
 
-pub use log_tree::{DiffStat, FileStatus, NodeContent, NodeId, NodeKind, VisibleNode};
+pub use log_tree::{DiffLine, DiffStat, FileStatus, NodeContent, NodeId, NodeKind, VisibleNode};
 
 pub use model::{Changes, CommandOutput, DEFAULT_REVSET, FileToOpen, Info, Session};
 pub use op_heads::OperationMonitor;

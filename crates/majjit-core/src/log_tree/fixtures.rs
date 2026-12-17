@@ -129,6 +129,36 @@ fn rename_uses_the_destination_path_and_both_files_count_toward_totals() -> Resu
 }
 
 #[test]
+fn diff_targets_distinguish_deleted_lines_from_their_replacements() -> Result<()> {
+    let log = expanded_log_with(concat!(
+        "Modified regular file src/new.rs:\n",
+        "   1     : removed\n",
+        "    ...\n",
+        "  12   11: context\n",
+        "  13     : old\n",
+        "       12: new\n",
+    ))?;
+    let targets = log
+        .visible_nodes()
+        .filter(|node| matches!(node.id.kind(), NodeKind::Hunk | NodeKind::Line))
+        .map(|node| log.diff_line(&node.id))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        [
+            Some(DiffLine::Old(1)),
+            Some(DiffLine::Old(1)),
+            Some(DiffLine::New(11)),
+            Some(DiffLine::New(11)),
+            Some(DiffLine::Old(13)),
+            Some(DiffLine::New(12)),
+            None,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn diff_lines_keep_their_text_and_number_each_side_independently() -> Result<()> {
     let cases = [
         (

@@ -1,6 +1,6 @@
 use crate::{
     command::Command,
-    log_tree::{Commit, JjLog, NodeId, NodeKind, VisibleNode},
+    log_tree::{Commit, DiffLine, JjLog, NodeId, NodeKind, VisibleNode},
     prompt::{Answer, Candidate, Prompt, PromptId, PromptKind},
     shell_out::{CommandResult, GlobalArgs, JjCommand, JjCommandError, JjEffect, QueuedJjCommand},
 };
@@ -177,6 +177,10 @@ impl Session {
 
     pub fn get_selected_change_id(&self) -> Option<&str> {
         Some(&self.selected_commit()?.change_id)
+    }
+
+    pub fn selected_diff_line(&self) -> Option<DiffLine> {
+        self.jj_log.diff_line(self.selected()?)
     }
 
     pub fn prompt(&self) -> Option<&Prompt> {
