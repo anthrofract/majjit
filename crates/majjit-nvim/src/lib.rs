@@ -1,7 +1,8 @@
+mod effects;
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, Info, NodeId, NodeKind, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, NodeId, NodeKind, Request, Worker, WorkerEvent,
     command::Command,
     command_tree::{CommandTree, CommandTreeNodeChildren, Key},
     prompt::{Answer, PromptKind},
@@ -49,6 +50,13 @@ fn menu(lua: &Lua, children: &CommandTreeNodeChildren, root: bool) -> Result<Tab
 impl View {
     fn sync(&mut self, lua: &Lua) -> Result<Table> {
         let session = self.worker.session_mut().unwrap();
+        if let Some(prompt) = session.prompt()
+            && matches!(&prompt.kind, PromptKind::Select { candidates, .. } if candidates.is_empty())
+        {
+            let title = prompt.title;
+            session.clear();
+            session.show_message(format!("No matches for {title}"));
+        }
         let changes = session.take_changes();
         let update = lua.create_table()?;
         if changes.log_changed {
@@ -84,13 +92,6 @@ impl View {
             input.set("title", prompt.title)?;
             match &prompt.kind {
                 PromptKind::Text { initial } => input.set("initial", initial.as_str())?,
-                PromptKind::Select { candidates, .. } if candidates.is_empty() => {
-                    let message = Info::Message(format!("No matches for {}", prompt.title));
-                    session.clear();
-                    self.tree.clear();
-                    update.set("panel", text(lua, render::info(&message))?)?;
-                    return Ok(update);
-                }
                 PromptKind::Select { candidates, .. } => {
                     input.set(
                         "items",
@@ -158,6 +159,14 @@ impl View {
                 command
             }
         };
+        if matches!(
+            command,
+            Command::View { .. } | Command::Interdiff { .. } | Command::Evolog { patch: true }
+        ) {
+            session.clear();
+            session.show_message("Diff viewing is not supported");
+            return self.sync(lua).map(Some);
+        }
         if let Some(node) = node
             && session.selected() != Some(node)
             && !session.select(node.clone())
@@ -214,7 +223,12 @@ impl UserData for View {
                     WorkerEvent::Progress { finished, running } => {
                         progress = Some((finished, running))
                     }
-                    WorkerEvent::OpenFile(..) | WorkerEvent::RunJj(..) => {}
+                    WorkerEvent::OpenFile(file, reply) => {
+                        return effects::file(lua, file, reply).map(Some);
+                    }
+                    WorkerEvent::RunJj(effect, reply) => {
+                        return effects::command(lua, &effect, reply).map(Some);
+                    }
                 }
             }
             let Some((finished, running)) = progress else {
@@ -255,7 +269,11 @@ fn majjit() -> Result<()> {
         .load(include_str!("panel.lua"))
         .set_name("@majjit/panel.lua")
         .eval()?;
-    let module: Table = ui.get::<Function>("init")?.call((start, panel))?;
+    let run: Function = lua
+        .load(include_str!("terminal.lua"))
+        .set_name("@majjit/terminal.lua")
+        .eval()?;
+    let module: Table = ui.get::<Function>("init")?.call((start, panel, run))?;
     lua.globals()
         .get::<Table>("package")?
         .get::<Table>("loaded")?

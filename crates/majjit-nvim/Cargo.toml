@@ -9,6 +9,7 @@ name = "majjit"
 crate-type = ["cdylib"]
 
 [dependencies]
+anyhow.workspace = true
 anstyle = "1.0.15"
 majjit-core.workspace = true
 mlua = { version = "0.10", features = ["module"] }

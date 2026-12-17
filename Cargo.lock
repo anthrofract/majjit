@@ -793,6 +793,7 @@ name = "majjit-nvim"
 version = "0.1.0"
 dependencies = [
  "anstyle",
+ "anyhow",
  "majjit-core",
  "mlua",
  "nvim-oxi",

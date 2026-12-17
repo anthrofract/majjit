@@ -148,7 +148,7 @@ impl Session {
         self.changes.info_changed = true;
     }
 
-    fn show_message(&mut self, message: impl Into<String>) {
+    pub fn show_message(&mut self, message: impl Into<String>) {
         self.set_info(Some(Info::Message(message.into())));
     }
 
