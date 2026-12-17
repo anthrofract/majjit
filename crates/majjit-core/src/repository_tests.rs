@@ -457,6 +457,10 @@ fn restoring_a_literal_file_does_not_touch_files_matching_its_name_as_a_glob() -
 #[test]
 fn file_picker_and_diff_keep_literal_quotes_and_backslashes() -> Result<()> {
     in_repo(|repo| {
+        jj(
+            repo,
+            &["config", "set", "--repo", "snapshot.auto-track", "none()"],
+        )?;
         let path = r#"-say "hello" \ [1].txt "#;
         fs::write(repo.join(path), "contents\n")?;
         let mut s = session(repo)?;
@@ -465,7 +469,8 @@ fn file_picker_and_diff_keep_literal_quotes_and_backslashes() -> Result<()> {
             bail!("Expected file choices");
         };
         assert_eq!(candidates[0].display, path);
-        s.clear();
+        s.submit_prompt(Some(Answer::Choice(0)))?;
+        drain(&mut s)?;
         dispatch(&mut s, Command::MoveIn)?;
         dispatch(&mut s, Command::MoveIn)?;
         assert!(s.visible_nodes().any(|node| matches!(node.content,

@@ -77,7 +77,6 @@ programs.nixvim = {
 - `jj duplicate`
 - `jj edit`
 - `jj evolog`
-- `jj file list`
 - `jj file show`
 - `jj file track`
 - `jj file untrack`

@@ -13,11 +13,16 @@ pub use log::log;
 
 // Literal user input (paths, command arguments) must not be interpreted as styling
 fn push_plain(builder: &mut StyledStringBuilder, text: &str) {
-    let mut parts = text.split('\x1b');
-    builder.push_text(parts.next().unwrap());
-    for part in parts {
-        builder.push_text("\\x1b");
-        builder.push_text(part);
+    for part in text.split_inclusive(['\x1b', '\n']) {
+        if let Some(prefix) = part.strip_suffix('\x1b') {
+            builder.push_text(prefix);
+            builder.push_text("\\x1b");
+        } else if let Some(prefix) = part.strip_suffix('\n') {
+            builder.push_text(prefix);
+            builder.push_text("\\n");
+        } else {
+            builder.push_text(part);
+        }
     }
 }
 

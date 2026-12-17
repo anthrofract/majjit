@@ -486,7 +486,7 @@ fn build_bindings() -> CommandTreeNode {
     });
 
     m.menu('f', "File", "File", |m| {
-        m.cmd('t', "Track (enter filepath)", Command::FileTrack);
+        m.cmd('t', "Track an untracked path", Command::FileTrack);
         m.cmd(
             'u',
             "Untrack selection (must be ignored)",

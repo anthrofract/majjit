@@ -25,7 +25,7 @@ local function columns(text, width)
   text.lines = rows
 end
 
-return function(draw, buf)
+return function(draw)
   local win
 
   local function open()
@@ -38,16 +38,12 @@ return function(draw, buf)
     end)
   end
 
-  local function panel(text)
+  local function panel(text, anchor)
     if not text then
       if open() then
         api.nvim_win_close(win, true)
       end
       win = nil
-      return
-    end
-    local anchor = vim.fn.bufwinid(buf)
-    if anchor == -1 then
       return
     end
     local width, room = api.nvim_win_get_width(anchor), api.nvim_win_get_height(anchor) - 1

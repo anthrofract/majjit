@@ -42,13 +42,15 @@ end
 local function open(view, panel_factory, run)
   local previous = api.nvim_get_current_buf()
   local buf = api.nvim_create_buf(false, true)
-  local panel, scroll = panel_factory(draw, buf)
+  local win = api.nvim_get_current_win()
+  local panel, scroll = panel_factory(draw)
   local opts = { buffer = buf, nowait = true }
   local mapped = {}
   local cleanup
   local apply
   local function map(key)
     vim.keymap.set("n", key, function()
+      win = api.nvim_get_current_win()
       apply(view:key(vim.fn.line("."), key))
     end, opts)
   end
@@ -76,8 +78,7 @@ local function open(view, panel_factory, run)
     if update.log then
       draw(buf, update.log)
     end
-    local win = vim.fn.bufwinid(buf)
-    if update.cursor and win ~= -1 then
+    if update.cursor then
       api.nvim_win_set_cursor(win, { update.cursor, 0 })
     end
     if update.ignore_immutable ~= nil then
@@ -91,7 +92,7 @@ local function open(view, panel_factory, run)
       end
     end
     bindings()
-    panel(update.panel)
+    panel(update.panel, win)
     if update.file then
       local ok, err = pcall(open_file, win, update.file)
       if views[buf] then
@@ -106,7 +107,7 @@ local function open(view, panel_factory, run)
         end
       end
       if cmd.interactive then
-        cleanup = run(cmd, done)
+        cleanup = run(cmd, done, win)
       else
         local ok, job = pcall(
           vim.system,
@@ -146,10 +147,12 @@ local function open(view, panel_factory, run)
 
   views[buf] = function()
     local ok, err = pcall(function()
+      if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= buf then
+        win = vim.fn.win_findbuf(buf)[1]
+      end
       apply(view:poll())
       if views[buf] then
-        local win = vim.fn.bufwinid(buf)
-        view:refresh(win ~= -1 and api.nvim_win_get_cursor(win)[1] or nil)
+        view:refresh(api.nvim_win_get_cursor(win)[1])
       end
     end)
     if not ok then
@@ -159,11 +162,17 @@ local function open(view, panel_factory, run)
       vim.notify(tostring(err), vim.log.levels.ERROR)
     end
   end
+  local colors = api.nvim_create_autocmd("ColorScheme", {
+    callback = function()
+      view:recolor()
+    end,
+  })
   api.nvim_create_autocmd("BufWipeout", {
     buffer = buf,
     once = true,
     callback = function()
       views[buf] = nil
+      api.nvim_del_autocmd(colors)
       view:close()
       panel(nil)
       if cleanup then
@@ -192,7 +201,11 @@ local function open(view, panel_factory, run)
       api.nvim_buf_delete(buf, { force = true })
     end
   end, opts)
-  api.nvim_set_current_buf(buf)
+  local ok, err = pcall(api.nvim_set_current_buf, buf)
+  if not ok then
+    api.nvim_buf_delete(buf, { force = true })
+    error(err)
+  end
 end
 
 local function init(start, panel_factory, run)

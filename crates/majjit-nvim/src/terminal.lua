@@ -3,8 +3,7 @@ local api = vim.api
 -- Runs an interactive command in a temporary bottom terminal split. Calls
 -- done(success, output) when it exits, or done(nil) if the terminal is closed
 -- first. Returns a function that stops the command without calling done.
-return function(cmd, done)
-  local origin = api.nvim_get_current_win()
+return function(cmd, done, origin)
   local buf = api.nvim_create_buf(false, true)
   local finished = false
 
@@ -21,27 +20,30 @@ return function(cmd, done)
     end
   end
 
-  api.nvim_open_win(buf, true, { split = "below", win = -1 })
-  local ok, job = pcall(vim.fn.jobstart, cmd.argv, {
-    term = true,
-    cwd = cmd.cwd,
-    env = cmd.env,
-    on_exit = function(_, code)
-      if finished then
-        return
-      end
-      finished = true
-      local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-      while #lines > 0 and lines[#lines]:match("^%s*$") do
-        lines[#lines] = nil
-      end
-      if code ~= 0 then
-        lines[#lines + 1] = ("%s exited with code %d"):format(cmd.argv[1], code)
-      end
-      close()
-      done(code == 0, table.concat(lines, "\n"))
-    end,
-  })
+  local focus = api.nvim_get_current_win() == origin
+  local win = api.nvim_open_win(buf, focus, { split = "below", win = origin })
+  local ok, job = pcall(api.nvim_win_call, win, function()
+    return vim.fn.jobstart(cmd.argv, {
+      term = true,
+      cwd = cmd.cwd,
+      env = cmd.env,
+      on_exit = function(_, code)
+        if finished then
+          return
+        end
+        finished = true
+        local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+        while #lines > 0 and lines[#lines]:match("^%s*$") do
+          lines[#lines] = nil
+        end
+        if code ~= 0 then
+          lines[#lines + 1] = ("%s exited with code %d"):format(cmd.argv[1], code)
+        end
+        close()
+        done(code == 0, table.concat(lines, "\n"))
+      end,
+    })
+  end)
   local function cleanup()
     finished = true
     close()
@@ -70,6 +72,8 @@ return function(cmd, done)
       end
     end,
   })
-  vim.cmd.startinsert()
+  if focus then
+    vim.cmd.startinsert()
+  end
   return cleanup
 end

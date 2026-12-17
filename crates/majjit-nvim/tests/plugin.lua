@@ -54,9 +54,19 @@ jj("new", "-m", "Second change")
 vim.fn.writefile({ "new" }, "a file")
 
 local previous = api.nvim_get_current_buf()
+vim.wo.winfixbuf = true
+local ok = pcall(majjit.open)
+vim.wo.winfixbuf = false
+assert(not ok and api.nvim_get_current_buf() == previous)
+for _, buf in ipairs(api.nvim_list_bufs()) do
+  assert(vim.bo[buf].filetype ~= "majjit")
+end
+
 local log = open()
 assert(#api.nvim_list_wins() == 1 and not vim.bo.modifiable)
-assert(#api.nvim_buf_get_extmarks(log, -1, 0, -1, {}) > 0)
+local group = api.nvim_buf_get_extmarks(log, -1, 0, -1, { details = true })[1][4].hl_group
+vim.cmd.colorscheme("default")
+assert(next(api.nvim_get_hl(0, { name = group })))
 key("j<Tab>")
 assert(not contents():find("modified a file"))
 key("?")
@@ -68,10 +78,16 @@ assert(panel() == "" and api.nvim_get_current_buf() == previous and not api.nvim
 
 log = open()
 assert(contents():find("modified a file"))
+local origin = api.nvim_get_current_win()
+vim.cmd.split()
+local other = api.nvim_get_current_win()
+api.nvim_set_current_win(origin)
 key("l<Tab>lo")
 wait(function()
-  return not api.nvim_buf_is_valid(log)
+  return api.nvim_win_get_buf(origin) ~= log
 end)
+assert(api.nvim_win_get_buf(other) == log)
+api.nvim_win_close(other, true)
 assert(contents() == "new" and vim.bo.modifiable and vim.fn.expand("%:t") == "a file")
 log = open()
 vim.fn.search("First change")
@@ -151,3 +167,21 @@ wait(function()
 end)
 key("q")
 assert(#api.nvim_list_wins() == 1)
+
+vim.fn.writefile({ "literal" }, "two\nlines")
+jj("describe", "-m", "Multiline path")
+open()
+assert(contents():find("two\\nlines", 1, true))
+key("q")
+
+jj("config", "set", "--repo", "snapshot.auto-track", "none()")
+vim.fn.mkdir("untracked")
+vim.fn.writefile({ "track me" }, "untracked/file")
+open()
+key("ft")
+respond("File track", "untracked/")
+wait(function()
+  return contents():find("untracked/file")
+end)
+assert(jj("file", "list"):find("untracked/file"))
+key("q")

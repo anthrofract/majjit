@@ -194,7 +194,12 @@ impl JjCommandSpec {
     fn file(mut self, path: Option<&str>) -> Self {
         if let Some(path) = path {
             let escaped = path.replace('\\', r"\\").replace('"', r#"\""#);
-            self.args.push(format!(r#"root-file:"{escaped}""#));
+            let kind = if path.ends_with('/') {
+                "root"
+            } else {
+                "root-file"
+            };
+            self.args.push(format!(r#"{kind}:"{escaped}""#));
         }
         self
     }
@@ -704,8 +709,8 @@ impl JjCommand {
         Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
-    pub fn jj_file_list(global_args: GlobalArgs) -> Self {
-        let args = ["file", "list", "--template", r#"path ++ "\0""#];
+    pub fn jj_untracked_status(global_args: GlobalArgs) -> Self {
+        let args = ["status"];
         Self(JjCommandSpec::new_no_color(
             &args,
             global_args,

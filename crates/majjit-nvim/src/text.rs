@@ -1,51 +1,66 @@
 use anstyle::{Color, Effects, Style};
-use mlua::{Function, Lua, Result, Table, Value};
+use mlua::{Function, Lua, Result, String as LuaString, Table, Value};
 use std::{
     collections::{HashMap, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
 };
 use styled_str::StyledString;
 
-pub(super) fn text(lua: &Lua, lines: impl IntoIterator<Item = StyledString>) -> Result<Table> {
-    let vim: Table = lua.globals().get("vim")?;
-    let set_hl: Function = vim.get::<Table>("api")?.get("nvim_set_hl")?;
-    let globals = vim.get("g")?;
-    let mut groups = HashMap::new();
-    let strings = lua.create_table()?;
-    let marks = lua.create_table()?;
-    for (row, line) in lines.into_iter().enumerate() {
-        strings.raw_push(line.text())?;
-        let mut start = 0;
-        for span in line.as_str().spans() {
-            let end = start + span.text.len();
-            if start != end && !span.style.is_plain() {
-                let name = match groups.entry(span.style) {
-                    Entry::Occupied(group) => group.into_mut(),
-                    Entry::Vacant(group) => {
-                        let mut hash = DefaultHasher::new();
-                        span.style.hash(&mut hash);
-                        let name = lua.create_string(format!("Majjit_{:x}", hash.finish()))?;
-                        set_hl.call::<()>((0, &name, highlight(lua, &globals, span.style)?))?;
-                        group.insert(name)
-                    }
-                };
-                let mark = lua.create_table_with_capacity(4, 0)?;
-                mark.raw_push(row)?;
-                mark.raw_push(start)?;
-                mark.raw_push(end)?;
-                mark.raw_push(&*name)?;
-                marks.raw_push(mark)?;
-            }
-            start = end;
+#[derive(Default)]
+pub(super) struct Highlights(HashMap<Style, LuaString>);
+
+impl Highlights {
+    pub(super) fn restore(&self, lua: &Lua) -> Result<()> {
+        for (&style, name) in &self.0 {
+            define(lua, name, style)?;
         }
+        Ok(())
     }
-    let result = lua.create_table()?;
-    result.set("lines", strings)?;
-    result.set("marks", marks)?;
-    Ok(result)
+
+    pub(super) fn text(
+        &mut self,
+        lua: &Lua,
+        lines: impl IntoIterator<Item = StyledString>,
+    ) -> Result<Table> {
+        let strings = lua.create_table()?;
+        let marks = lua.create_table()?;
+        for (row, line) in lines.into_iter().enumerate() {
+            strings.raw_push(line.text())?;
+            let mut start = 0;
+            for span in line.as_str().spans() {
+                let end = start + span.text.len();
+                if start != end && !span.style.is_plain() {
+                    let name = match self.0.entry(span.style) {
+                        Entry::Occupied(group) => group.into_mut(),
+                        Entry::Vacant(group) => {
+                            let mut hash = DefaultHasher::new();
+                            span.style.hash(&mut hash);
+                            let name = lua.create_string(format!("Majjit_{:x}", hash.finish()))?;
+                            define(lua, &name, span.style)?;
+                            group.insert(name)
+                        }
+                    };
+                    let mark = lua.create_table_with_capacity(4, 0)?;
+                    mark.raw_push(row)?;
+                    mark.raw_push(start)?;
+                    mark.raw_push(end)?;
+                    mark.raw_push(&*name)?;
+                    marks.raw_push(mark)?;
+                }
+                start = end;
+            }
+        }
+        let result = lua.create_table()?;
+        result.set("lines", strings)?;
+        result.set("marks", marks)?;
+        Ok(result)
+    }
 }
 
-fn highlight(lua: &Lua, globals: &Table, style: Style) -> Result<Table> {
+fn define(lua: &Lua, name: &LuaString, style: Style) -> Result<()> {
+    let vim: Table = lua.globals().get("vim")?;
+    let set_hl: Function = vim.get::<Table>("api")?.get("nvim_set_hl")?;
+    let globals: Table = vim.get("g")?;
     let opts = lua.create_table()?;
     for (key, color) in [
         ("fg", style.get_fg_color()),
@@ -97,5 +112,5 @@ fn highlight(lua: &Lua, globals: &Table, style: Style) -> Result<Table> {
             opts.set(key, true)?;
         }
     }
-    Ok(opts)
+    set_hl.call((0, name, opts))
 }

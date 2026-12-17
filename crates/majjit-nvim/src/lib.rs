@@ -10,17 +10,23 @@ use majjit_core::{
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, UserData, UserDataMethods};
 use nvim_oxi::libuv::AsyncHandle;
-use text::text;
+use text::Highlights;
 
 struct View {
     worker: Worker,
     operations: OperationMonitor,
+    highlights: Highlights,
     rows: Vec<(usize, NodeId)>,
     tree: CommandTree,
     help: bool,
 }
 
-fn menu(lua: &Lua, children: &CommandTreeNodeChildren, root: bool) -> Result<Table> {
+fn menu(
+    highlights: &mut Highlights,
+    lua: &Lua,
+    children: &CommandTreeNodeChildren,
+    root: bool,
+) -> Result<Table> {
     let mut lines = Vec::new();
     for (heading, entries) in render::help_groups(children) {
         lines.push(render::help_entry(heading, ""));
@@ -43,7 +49,7 @@ fn menu(lua: &Lua, children: &CommandTreeNodeChildren, root: bool) -> Result<Tab
             lines.push(render::help_entry(key, label));
         }
     }
-    let panel = text(lua, lines)?;
+    let panel = highlights.text(lua, lines)?;
     panel.set("menu", true)?;
     Ok(panel)
 }
@@ -54,12 +60,12 @@ impl View {
         rows[..end].last().map(|(_, node)| node)
     }
 
-    fn refresh(&mut self, row: Option<usize>) -> Result<()> {
+    fn refresh(&mut self, row: usize) -> Result<()> {
         if let Some(session) = self.worker.session_mut()
             && session.prompt().is_none()
             && self.operations.take_change().map_err(Error::runtime)?
         {
-            if let Some(node) = row.and_then(|row| Self::node_at(&self.rows, row))
+            if let Some(node) = Self::node_at(&self.rows, row)
                 && session.selected() != Some(node)
             {
                 session.select(node.clone());
@@ -96,7 +102,7 @@ impl View {
                 row += lines.len();
                 lines
             });
-            update.set("log", text(lua, lines)?)?;
+            update.set("log", self.highlights.text(lua, lines)?)?;
         }
         if changes.selection_changed
             && let Some((row, _)) = self
@@ -124,11 +130,16 @@ impl View {
             }
             update.set("prompt", input)?;
         } else if let Some(info) = session.info() {
-            update.set("panel", text(lua, render::info(info))?)?;
+            update.set("panel", self.highlights.text(lua, render::info(info))?)?;
         } else if self.help || self.tree.is_pending() {
             update.set(
                 "panel",
-                menu(lua, self.tree.current_children(), !self.tree.is_pending())?,
+                menu(
+                    &mut self.highlights,
+                    lua,
+                    self.tree.current_children(),
+                    !self.tree.is_pending(),
+                )?,
             )?;
         }
         update.set("ignore_immutable", session.ignore_immutable())?;
@@ -225,6 +236,7 @@ impl UserData for View {
                 })
                 .collect::<Vec<_>>())
         });
+        methods.add_method("recolor", |lua, view, ()| view.highlights.restore(lua));
         methods.add_method_mut("key", |lua, view, args| view.key(lua, args));
         methods.add_method_mut("refresh", |_, view, row| view.refresh(row));
         methods.add_method_mut(
@@ -258,7 +270,11 @@ impl UserData for View {
                 return Ok(None);
             };
             let update = lua.create_table()?;
-            update.set("panel", text(lua, render::progress(&finished, &running))?)?;
+            update.set(
+                "panel",
+                view.highlights
+                    .text(lua, render::progress(&finished, &running))?,
+            )?;
             Ok(Some(update))
         });
     }
@@ -286,6 +302,7 @@ fn majjit() -> Result<()> {
         Ok(View {
             worker,
             operations,
+            highlights: Highlights::default(),
             rows: Vec::new(),
             tree: CommandTree::new(),
             help: false,

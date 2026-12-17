@@ -245,11 +245,6 @@ impl Session {
             .collect())
     }
 
-    fn get_file_list(&self) -> Result<Vec<String>> {
-        let output = JjCommand::jj_file_list(self.global_args.clone()).run()?;
-        Ok(output.split_terminator('\0').map(str::to_owned).collect())
-    }
-
     fn log_revset_candidates(&self, for_selection: bool) -> Vec<Candidate> {
         let mut candidates = Vec::new();
         for commit in self.jj_log.commits() {
@@ -714,10 +709,14 @@ impl Session {
     }
 
     fn jj_file_track(&mut self) -> Result<()> {
-        let candidates = self
-            .get_file_list()?
-            .into_iter()
-            .map(Candidate::from_display)
+        // jj status collapses wholly untracked directories to a single path ending in /
+        let status = JjCommand::jj_untracked_status(self.global_args.clone()).run()?;
+        let candidates = status
+            .lines()
+            .skip_while(|line| *line != "Untracked paths:")
+            .skip(1)
+            .map_while(|line| line.strip_prefix("? "))
+            .map(|path| Candidate::from_display(path.to_owned()))
             .collect();
         self.start_selection("File track", candidates, true, |session, file_path| {
             let cmd = JjCommand::jj_file_track(&file_path, session.global_args.clone());

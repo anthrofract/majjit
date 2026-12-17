@@ -41,7 +41,7 @@
           version = "0.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeCheckInputs = [
+          nativeInstallCheckInputs = [
             pkgs.jujutsu
             pkgs.neovim
           ];
@@ -49,18 +49,17 @@
             "-p"
             "majjit-nvim"
           ];
-          cargoTestFlags = [
-            "-p"
-            "majjit-nvim"
-          ];
-          preCheck = ''
-            export HOME=$TMPDIR
-          '';
+          doCheck = false;
+          doInstallCheck = true;
           postInstall = ''
             mkdir -p $out/lua
             mv $out/lib/libmajjit${pkgs.stdenv.hostPlatform.extensions.sharedLibrary} $out/lua/majjit.so
             rmdir $out/lib
-            nvim --clean -i NONE --headless --cmd "set rtp^=$out" -l crates/majjit-nvim/tests/plugin.lua
+          '';
+          installCheckPhase = ''
+            runHook preInstallCheck
+            HOME=$TMPDIR nvim --clean -i NONE --headless --cmd "set rtp^=$out" -l crates/majjit-nvim/tests/plugin.lua
+            runHook postInstallCheck
           '';
         };
     in
