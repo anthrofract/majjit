@@ -90,7 +90,7 @@ local function open(start, panel_factory, run)
   local view = start(root, cwd)
   local buf = api.nvim_create_buf(false, true)
   local win = api.nvim_get_current_win()
-  local panel, scroll, resize = panel_factory(draw)
+  local panel, scroll, resize = panel_factory(draw, ns)
   local opts = { buffer = buf, nowait = true }
   local mapped = {}
   local cleanup
@@ -183,7 +183,10 @@ local function open(start, panel_factory, run)
       highlight_node(win)
     end
     bindings()
-    panel(update.panel, win)
+    -- A noninteractive command can arrive after its progress panel is already visible
+    if update.panel or not update.command or update.command.interactive then
+      panel(update.panel, win)
+    end
     if update.diff then
       open_diff(update.diff)
     elseif update.file then

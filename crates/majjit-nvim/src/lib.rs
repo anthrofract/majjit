@@ -301,6 +301,7 @@ impl UserData for View {
         );
         methods.add_method_mut("poll", |lua, view, ()| {
             let mut progress = None;
+            let mut command = None;
             while let Some(event) = view.worker.try_recv().map_err(Error::runtime)? {
                 match event {
                     WorkerEvent::Ready => return view.sync(lua).map(Some),
@@ -311,19 +312,27 @@ impl UserData for View {
                         return effects::file(lua, file, reply).map(Some);
                     }
                     WorkerEvent::RunJj(effect, reply) => {
-                        return effects::command(lua, &effect, reply).map(Some);
+                        let update = effects::command(lua, &effect, reply)?;
+                        if matches!(effect.as_ref(), majjit_core::JjEffect::Interactive(_)) {
+                            return Ok(Some(update));
+                        }
+                        command = Some(update);
+                        break;
                     }
                 }
             }
             let Some((finished, running)) = progress else {
-                return Ok(None);
+                return Ok(command);
             };
-            let update = lua.create_table()?;
-            update.set(
-                "panel",
-                view.highlights
-                    .text(lua, render::progress(&finished, &running))?,
-            )?;
+            let update = match command {
+                Some(update) => update,
+                None => lua.create_table()?,
+            };
+            let panel = view
+                .highlights
+                .text(lua, render::progress(&finished, &running))?;
+            panel.set("running", true)?;
+            update.set("panel", panel)?;
             Ok(Some(update))
         });
     }

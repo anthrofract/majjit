@@ -1,5 +1,6 @@
 local api = vim.api
 local max_entries = 17
+local frames = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 local above = { "", "─", "", "", "", "", "", "" }
 local below = { "", "", "", "", "", "─", "", "" }
 
@@ -46,12 +47,43 @@ local function columns(groups, width)
   return { lines = lines, marks = marks }
 end
 
-return function(draw)
+return function(draw, ns)
   local win, anchor, groups
   local width, room
+  local timer
 
   local function open()
     return win and api.nvim_win_is_valid(win)
+  end
+
+  local function stop_spinner()
+    if timer then
+      timer:close()
+      timer = nil
+    end
+  end
+
+  local function spin(buf, row)
+    local active = assert(vim.uv.new_timer())
+    timer = active
+    local frame, mark = 1, nil
+    local function tick()
+      if timer ~= active then
+        return
+      end
+      if not open() then
+        stop_spinner()
+        return
+      end
+      mark = api.nvim_buf_set_extmark(buf, ns, row, 0, {
+        id = mark,
+        virt_text = { { frames[frame] } },
+        virt_text_pos = "overlay",
+      })
+      frame = frame % #frames + 1
+    end
+    tick()
+    active:start(80, 80, vim.schedule_wrap(tick))
   end
 
   local function top(line)
@@ -70,6 +102,9 @@ return function(draw)
     end
     width, room = w, h
     if text then
+      if text.running then
+        text.lines[#text.lines + 1] = ""
+      end
       text.lines[#text.lines + 1] = ""
     end
     local count = text and #text.lines or api.nvim_buf_line_count(api.nvim_win_get_buf(win))
@@ -100,12 +135,17 @@ return function(draw)
       vim.wo[win][0].wrap = false
     end
     if text then
-      draw(api.nvim_win_get_buf(win), text)
-      top(1)
+      local buf = api.nvim_win_get_buf(win)
+      draw(buf, text)
+      if text.running then
+        spin(buf, count - 2)
+      end
+      top(text.running and math.max(1, count - height + 1) or 1)
     end
   end
 
   local function panel(text, origin)
+    stop_spinner()
     if not text then
       if open() then
         api.nvim_win_close(win, true)
