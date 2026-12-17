@@ -60,6 +60,7 @@
             mkdir -p $out/lua
             mv $out/lib/libmajjit${pkgs.stdenv.hostPlatform.extensions.sharedLibrary} $out/lua/majjit.so
             rmdir $out/lib
+            nvim --clean -i NONE --headless --cmd "set rtp^=$out" -l crates/majjit-nvim/tests/plugin.lua
           '';
         };
     in
