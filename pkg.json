@@ -1,0 +1,8 @@
+{
+  "name": "majjit",
+  "engines": { "nvim": ">=0.13.0" },
+  "scripts": {
+    "install": "crates/majjit-nvim/install.lua",
+    "update": "crates/majjit-nvim/install.lua"
+  }
+}

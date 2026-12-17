@@ -8,7 +8,25 @@ Once you run the program you can press `?` to show the help info. Most of the co
 
 ## Neovim plugin
 
-Add `majjit.url = "github:anthrofract/majjit";` to your flake inputs and make sure `jj` is on Neovim's `PATH`. With Nixvim:
+Make sure `jj` is on Neovim's `PATH`.
+
+### Neovim's built-in package manager
+
+On Linux or macOS, install Neovim 0.13+, Git and Rust 1.95+ with Cargo. Add this to your `init.lua`:
+
+```lua
+vim.pack.add({ "https://github.com/anthrofract/majjit" })
+
+vim.keymap.set("n", "<leader>jj", function()
+  require("majjit").open()
+end, { desc = "Open Majjit" })
+```
+
+Neovim builds Majjit automatically on install and update. Restart Neovim after an update to load the new native library.
+
+### Nixvim
+
+Add `majjit.url = "github:anthrofract/majjit";` to your flake inputs and configure Nixvim:
 
 ```nix
 programs.nixvim = {
@@ -25,6 +43,8 @@ programs.nixvim = {
   ];
 };
 ```
+
+### Usage
 
 `require("majjit").open()` opens the workspace at Neovim's current directory in the current window. `q` returns to the previous buffer. Leaving the last window displaying Majjit discards the session.
 
