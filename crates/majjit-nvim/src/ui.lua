@@ -145,12 +145,18 @@ local function open(view, panel_factory, run)
   end
 
   views[buf] = function()
-    local ok, update = pcall(view.poll, view)
+    local ok, err = pcall(function()
+      apply(view:poll())
+      if views[buf] then
+        local win = vim.fn.bufwinid(buf)
+        view:refresh(win ~= -1 and api.nvim_win_get_cursor(win)[1] or nil)
+      end
+    end)
     if not ok then
-      api.nvim_buf_delete(buf, { force = true })
-      vim.notify(tostring(update), vim.log.levels.ERROR)
-    else
-      apply(update)
+      if views[buf] then
+        api.nvim_buf_delete(buf, { force = true })
+      end
+      vim.notify(tostring(err), vim.log.levels.ERROR)
     end
   end
   api.nvim_create_autocmd("BufWipeout", {

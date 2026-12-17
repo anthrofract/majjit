@@ -2,7 +2,7 @@ mod effects;
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, NodeId, NodeKind, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, NodeId, NodeKind, OperationMonitor, Request, Worker, WorkerEvent,
     command::Command,
     command_tree::{CommandTree, CommandTreeNodeChildren, Key},
     prompt::{Answer, PromptKind},
@@ -14,6 +14,7 @@ use text::text;
 
 struct View {
     worker: Worker,
+    operations: OperationMonitor,
     rows: Vec<(usize, NodeId)>,
     tree: CommandTree,
     help: bool,
@@ -48,6 +49,28 @@ fn menu(lua: &Lua, children: &CommandTreeNodeChildren, root: bool) -> Result<Tab
 }
 
 impl View {
+    fn node_at(rows: &[(usize, NodeId)], row: usize) -> Option<&NodeId> {
+        let end = rows.partition_point(|(start, _)| *start <= row);
+        rows[..end].last().map(|(_, node)| node)
+    }
+
+    fn refresh(&mut self, row: Option<usize>) -> Result<()> {
+        if let Some(session) = self.worker.session_mut()
+            && session.prompt().is_none()
+            && self.operations.take_change().map_err(Error::runtime)?
+        {
+            if let Some(node) = row.and_then(|row| Self::node_at(&self.rows, row))
+                && session.selected() != Some(node)
+            {
+                session.select(node.clone());
+            }
+            self.worker
+                .submit(Request::Dispatch(Command::Refresh))
+                .map_err(Error::runtime)?;
+        }
+        Ok(())
+    }
+
     fn sync(&mut self, lua: &Lua) -> Result<Table> {
         let session = self.worker.session_mut().unwrap();
         if let Some(prompt) = session.prompt()
@@ -119,8 +142,7 @@ impl View {
         if session.prompt().is_some() {
             return Ok(None);
         }
-        let end = self.rows.partition_point(|(start, _)| *start <= row);
-        let node = self.rows[..end].last().map(|(_, node)| node);
+        let node = Self::node_at(&self.rows, row);
         let command = match key.as_str() {
             "l" | "<Right>" | "<Tab>" if node.is_none_or(|id| id.kind() != NodeKind::Commit) => {
                 return Ok(None);
@@ -204,6 +226,7 @@ impl UserData for View {
                 .collect::<Vec<_>>())
         });
         methods.add_method_mut("key", |lua, view, args| view.key(lua, args));
+        methods.add_method_mut("refresh", |_, view, row| view.refresh(row));
         methods.add_method_mut(
             "answer",
             |_, view, (value, index): (Option<String>, Option<usize>)| {
@@ -253,13 +276,16 @@ fn majjit() -> Result<()> {
     let handle = AsyncHandle::new(move || wake.call::<()>(())).map_err(Error::runtime)?;
     let start = lua.create_function(move |_, cwd: String| {
         let handle = handle.clone();
-        let worker =
-            Worker::start_with_wake(".".into(), cwd.into(), DEFAULT_REVSET.into(), move || {
-                let _ = handle.send();
-            })
+        let wake = move || {
+            let _ = handle.send();
+        };
+        let operations =
+            OperationMonitor::start_with_wake(&cwd, wake.clone()).map_err(Error::runtime)?;
+        let worker = Worker::start_with_wake(".".into(), cwd.into(), DEFAULT_REVSET.into(), wake)
             .map_err(Error::runtime)?;
         Ok(View {
             worker,
+            operations,
             rows: Vec::new(),
             tree: CommandTree::new(),
             help: false,
