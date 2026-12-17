@@ -1,32 +1,54 @@
 local api = vim.api
-local gap = 2
+local max_entries = 17
 local above = { "", "─", "", "", "", "", "", "" }
 local below = { "", "", "", "", "", "─", "", "" }
 
--- Menu labels are ASCII, so display widths and byte offsets coincide
-local function columns(text, width)
-  local stride = 1
-  for _, line in ipairs(text.lines) do
-    stride = math.max(stride, #line + gap)
+local function columns(groups, width)
+  local lines, marks = {}, {}
+  local top, left = 1, 1
+  for _, group in ipairs(groups) do
+    local positions = {}
+    local stride = #group.lines > max_entries and 21 or 42
+    for first = 1, #group.lines, max_entries do
+      local last = math.min(first + max_entries - 1, #group.lines)
+      local heading = first == 1 and group.heading or ""
+      local size = vim.fn.strdisplaywidth(heading)
+      for i = first, last do
+        size = math.max(size, vim.fn.strdisplaywidth(group.lines[i]))
+      end
+      if left > 1 and left + size > width then
+        top, left = #lines + 2, 1
+        lines[#lines + 1] = ""
+      end
+
+      local function append(row, value)
+        local prefix = lines[row] or ""
+        local padding = left - vim.fn.strdisplaywidth(prefix)
+        lines[row] = prefix .. string.rep(" ", padding) .. value
+        return #prefix + padding
+      end
+
+      local offset = append(top, heading)
+      if heading ~= "" then
+        marks[#marks + 1] = { top - 1, offset, offset + #heading, "Title" }
+      end
+      for i = first, last do
+        local row = top + 1 + i - first
+        positions[i] = { row - 1, append(row, group.lines[i]) }
+      end
+      left = left + math.max(stride, size + 1)
+    end
+    for _, mark in ipairs(group.marks) do
+      local pos = positions[mark[1] + 1]
+      marks[#marks + 1] = { pos[1], pos[2] + mark[2], pos[2] + mark[3], mark[4] }
+    end
   end
-  local count = math.max(1, math.floor((width + gap) / stride))
-  local height = math.ceil(#text.lines / count)
-  local rows = {}
-  for i, line in ipairs(text.lines) do
-    local row = (i - 1) % height + 1
-    local prefix = rows[row] or ""
-    local offset = math.floor((i - 1) / height) * stride
-    rows[row] = prefix .. string.rep(" ", offset - #prefix) .. line
-  end
-  for _, mark in ipairs(text.marks) do
-    local offset = math.floor(mark[1] / height) * stride
-    mark[1], mark[2], mark[3] = mark[1] % height, mark[2] + offset, mark[3] + offset
-  end
-  text.lines = rows
+  return { lines = lines, marks = marks }
 end
 
 return function(draw)
-  local win
+  local win, anchor, groups
+  local width, room
 
   local function open()
     return win and api.nvim_win_is_valid(win)
@@ -38,19 +60,20 @@ return function(draw)
     end)
   end
 
-  local function panel(text, anchor)
-    if not text then
-      if open() then
-        api.nvim_win_close(win, true)
-      end
-      win = nil
+  local function layout(text)
+    local w, h = api.nvim_win_get_width(anchor), api.nvim_win_get_height(anchor) - 1
+    if not text and width == w and room == h then
       return
     end
-    local width, room = api.nvim_win_get_width(anchor), api.nvim_win_get_height(anchor) - 1
-    if text.menu then
-      columns(text, width)
+    if groups and (text or w ~= width) then
+      text = columns(groups, w)
     end
-    local height = math.max(1, math.min(#text.lines, room))
+    width, room = w, h
+    if text then
+      text.lines[#text.lines + 1] = ""
+    end
+    local count = text and #text.lines or api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+    local height = math.max(1, math.min(count, room))
     local row, border = room - height, above
     local cursor = api.nvim_win_call(anchor, vim.fn.winline)
     if cursor > row and cursor > height + 1 then
@@ -76,8 +99,28 @@ return function(draw)
       vim.wo[win][0].scrolloff = 0
       vim.wo[win][0].wrap = false
     end
-    draw(api.nvim_win_get_buf(win), text)
-    top(1)
+    if text then
+      draw(api.nvim_win_get_buf(win), text)
+      top(1)
+    end
+  end
+
+  local function panel(text, origin)
+    if not text then
+      if open() then
+        api.nvim_win_close(win, true)
+      end
+      win, anchor, groups = nil, nil, nil
+      return
+    end
+    anchor, groups = origin, text.groups
+    layout(text)
+  end
+
+  local function resize()
+    if open() and api.nvim_win_is_valid(anchor) then
+      layout()
+    end
   end
 
   -- Scrolls the panel by delta pages; false when no panel is shown.
@@ -94,5 +137,5 @@ return function(draw)
     return true
   end
 
-  return panel, scroll
+  return panel, scroll, resize
 end

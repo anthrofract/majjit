@@ -1,5 +1,6 @@
 local api = vim.api
 local ns = api.nvim_create_namespace("majjit")
+local cursor_ns = api.nvim_create_namespace("majjit-cursor")
 local views = {}
 
 local function draw(buf, text)
@@ -43,14 +44,40 @@ local function open(view, panel_factory, run)
   local previous = api.nvim_get_current_buf()
   local buf = api.nvim_create_buf(false, true)
   local win = api.nvim_get_current_win()
-  local panel, scroll = panel_factory(draw)
+  local panel, scroll, resize = panel_factory(draw)
   local opts = { buffer = buf, nowait = true }
   local mapped = {}
   local cleanup
+  local pending
   local apply
+
+  local function highlight_node(target)
+    local first, after = view:node_range(api.nvim_win_get_cursor(target)[1], 0)
+    if not first then
+      api.nvim_buf_clear_namespace(buf, cursor_ns, 0, -1)
+      return
+    end
+    api.nvim_buf_set_extmark(buf, cursor_ns, first - 1, 0, {
+      id = 1,
+      end_row = after and after - 1 or api.nvim_buf_line_count(buf),
+      hl_group = "CursorLine",
+      hl_eol = true,
+      priority = 1,
+    })
+  end
+
+  local function begin_command()
+    win = api.nvim_get_current_win()
+    -- A picker can hide without calling its completion callback
+    if pending then
+      pending = nil
+      apply(view:cancel_prompt())
+    end
+  end
+
   local function map(key)
     vim.keymap.set("n", key, function()
-      win = api.nvim_get_current_win()
+      begin_command()
       apply(view:key(vim.fn.line("."), key))
     end, opts)
   end
@@ -80,6 +107,9 @@ local function open(view, panel_factory, run)
     end
     if update.cursor then
       api.nvim_win_set_cursor(win, { update.cursor, 0 })
+    end
+    if update.log or update.cursor then
+      highlight_node(win)
     end
     if update.ignore_immutable ~= nil then
       local warning = api.nvim_create_namespace("majjit-warning")
@@ -128,8 +158,10 @@ local function open(view, panel_factory, run)
     end
     local prompt = update.prompt
     if prompt then
+      pending = prompt
       local function answer(value, index)
-        if views[buf] then
+        if views[buf] and pending == prompt then
+          pending = nil
           view:answer(value, index)
         end
       end
@@ -162,6 +194,13 @@ local function open(view, panel_factory, run)
       vim.notify(tostring(err), vim.log.levels.ERROR)
     end
   end
+  api.nvim_create_autocmd({ "CursorMoved", "WinEnter" }, {
+    buffer = buf,
+    callback = function()
+      highlight_node(0)
+    end,
+  })
+  local resize_id = api.nvim_create_autocmd({ "VimResized", "WinResized" }, { callback = resize })
   local colors = api.nvim_create_autocmd("ColorScheme", {
     callback = function()
       view:recolor()
@@ -173,6 +212,7 @@ local function open(view, panel_factory, run)
     callback = function()
       views[buf] = nil
       api.nvim_del_autocmd(colors)
+      api.nvim_del_autocmd(resize_id)
       view:close()
       panel(nil)
       if cleanup then
@@ -187,6 +227,26 @@ local function open(view, panel_factory, run)
     map(key)
   end
   bindings()
+  for _, key in ipairs({ "<RightMouse>", "<2-RightMouse>", "<3-RightMouse>", "<4-RightMouse>" }) do
+    vim.keymap.set("n", key, function()
+      local mouse = vim.fn.getmousepos()
+      if mouse.line == 0 or api.nvim_win_get_buf(mouse.winid) ~= buf then
+        return key
+      end
+      return "<LeftMouse><Tab>"
+    end, { buffer = buf, expr = true, remap = true })
+  end
+  -- The first click already positioned the cursor and may have scrolled the log
+  vim.keymap.set("n", "<2-LeftMouse>", "<Tab>", { buffer = buf, remap = true })
+  for key, delta in pairs({ j = 1, k = -1, ["<Down>"] = 1, ["<Up>"] = -1 }) do
+    vim.keymap.set("n", key, function()
+      begin_command()
+      local row = view:node_range(vim.fn.line("."), delta * vim.v.count1)
+      if row then
+        api.nvim_win_set_cursor(win, { row, 0 })
+      end
+    end, opts)
+  end
   for key, delta in pairs({ ["<C-f>"] = 1, ["<C-b>"] = -1 }) do
     vim.keymap.set("n", key, function()
       if not scroll(delta) then
@@ -206,6 +266,9 @@ local function open(view, panel_factory, run)
     api.nvim_buf_delete(buf, { force = true })
     error(err)
   end
+  vim.wo[win][0].number = false
+  vim.wo[win][0].relativenumber = false
+  vim.wo[win][0].cursorline = false
 end
 
 local function init(start, panel_factory, run)

@@ -27,37 +27,71 @@ fn menu(
     children: &CommandTreeNodeChildren,
     root: bool,
 ) -> Result<Table> {
-    let mut lines = Vec::new();
+    let groups = lua.create_table()?;
+    let mut add = |heading: &str, entries| -> Result<()> {
+        let group = highlights.text(lua, entries)?;
+        group.set("heading", heading)?;
+        groups.raw_push(group)
+    };
     for (heading, entries) in render::help_groups(children) {
-        lines.push(render::help_entry(heading, ""));
-        lines.extend(entries);
+        add(heading, entries)?;
     }
     if root {
-        for (key, label) in [
-            ("Tab", "Toggle files"),
-            ("l", "Move in"),
-            ("h", "Fold parent"),
-            ("H", "Select parent"),
-            ("@", "Working copy"),
-            ("BS", "Refresh"),
-            ("I", "Toggle --ignore-immutable"),
-            ("Esc", "Clear or reset"),
-            ("Ctrl-b/f", "Scroll output"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ] {
-            lines.push(render::help_entry(key, label));
-        }
+        let entries = |items: &[(&str, &str)]| {
+            items
+                .iter()
+                .map(|(key, label)| render::help_entry(key, label))
+                .collect()
+        };
+        add(
+            "Navigation",
+            entries(&[
+                ("Tab        ", "Toggle folding"),
+                ("Ctrl-d/PgDn", "Move down page"),
+                ("Ctrl-u/PgUp", "Move up page"),
+                ("↓/j        ", "Move down"),
+                ("↑/k        ", "Move up"),
+                ("→/l        ", "Move in & unfold"),
+                ("←/h        ", "Move out & fold"),
+                ("Shift-←/H  ", "Move out"),
+                ("@          ", "Select @ change"),
+            ]),
+        )?;
+        add(
+            "General",
+            entries(&[
+                ("Bksp", "Refresh log tree"),
+                ("Esc", "Clear app state"),
+                ("I", "Toggle --ignore-immutable"),
+                ("?", "Show help"),
+                ("q", "Quit"),
+            ]),
+        )?;
     }
-    let panel = highlights.text(lua, lines)?;
-    panel.set("menu", true)?;
+    let panel = lua.create_table()?;
+    panel.set("groups", groups)?;
     Ok(panel)
 }
 
 impl View {
+    fn node_index(rows: &[(usize, NodeId)], row: usize) -> Option<usize> {
+        rows.partition_point(|(start, _)| *start <= row)
+            .checked_sub(1)
+    }
+
+    fn node_range(&self, row: usize, delta: isize) -> (Option<usize>, Option<usize>) {
+        let Some(index) = Self::node_index(&self.rows, row) else {
+            return (None, None);
+        };
+        let target = index.saturating_add_signed(delta).min(self.rows.len() - 1);
+        (
+            Some(self.rows[target].0),
+            self.rows.get(target + 1).map(|node| node.0),
+        )
+    }
+
     fn node_at(rows: &[(usize, NodeId)], row: usize) -> Option<&NodeId> {
-        let end = rows.partition_point(|(start, _)| *start <= row);
-        rows[..end].last().map(|(_, node)| node)
+        Self::node_index(rows, row).map(|index| &rows[index].1)
     }
 
     fn refresh(&mut self, row: usize) -> Result<()> {
@@ -150,9 +184,6 @@ impl View {
         let Some(session) = self.worker.session_mut() else {
             return Ok(None);
         };
-        if session.prompt().is_some() {
-            return Ok(None);
-        }
         let node = Self::node_at(&self.rows, row);
         let command = match key.as_str() {
             "l" | "<Right>" | "<Tab>" if node.is_none_or(|id| id.kind() != NodeKind::Commit) => {
@@ -237,6 +268,13 @@ impl UserData for View {
                 .collect::<Vec<_>>())
         });
         methods.add_method("recolor", |lua, view, ()| view.highlights.restore(lua));
+        methods.add_method("node_range", |_, view, (row, delta)| {
+            Ok(view.node_range(row, delta))
+        });
+        methods.add_method_mut("cancel_prompt", |lua, view, ()| {
+            view.worker.session_mut().unwrap().clear();
+            view.sync(lua)
+        });
         methods.add_method_mut("key", |lua, view, args| view.key(lua, args));
         methods.add_method_mut("refresh", |_, view, row| view.refresh(row));
         methods.add_method_mut(

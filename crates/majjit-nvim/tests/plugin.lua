@@ -29,7 +29,7 @@ end
 local function panel()
   for _, win in ipairs(api.nvim_list_wins()) do
     if api.nvim_win_get_config(win).relative ~= "" then
-      return contents(api.nvim_win_get_buf(win))
+      return contents(api.nvim_win_get_buf(win)), win
     end
   end
   return ""
@@ -54,6 +54,8 @@ jj("new", "-m", "Second change")
 vim.fn.writefile({ "new" }, "a file")
 
 local previous = api.nvim_get_current_buf()
+vim.wo.number = true
+vim.wo.relativenumber = true
 vim.wo.winfixbuf = true
 local ok = pcall(majjit.open)
 vim.wo.winfixbuf = false
@@ -64,17 +66,73 @@ end
 
 local log = open()
 assert(#api.nvim_list_wins() == 1 and not vim.bo.modifiable)
-local group = api.nvim_buf_get_extmarks(log, -1, 0, -1, { details = true })[1][4].hl_group
+assert(not vim.wo.number and not vim.wo.relativenumber)
+local function check_highlight(first, last)
+  local marks = api.nvim_buf_get_extmarks(log, -1, 0, -1, { details = true })
+  local found = 0
+  for _, mark in ipairs(marks) do
+    local highlight = mark[4]
+    if highlight.hl_group == "CursorLine" then
+      found = found + 1
+      assert(mark[2] == first - 1 and highlight.end_row == last and highlight.hl_eol)
+    end
+  end
+  assert(found == 1)
+end
+check_highlight(1, 3)
+local group = api.nvim_buf_get_extmarks(log, api.nvim_get_namespaces().majjit, 0, -1, { details = true })[1][4].hl_group
 vim.cmd.colorscheme("default")
 assert(next(api.nvim_get_hl(0, { name = group })))
-key("j<Tab>")
+key("j")
+assert(api.nvim_get_current_line():find("modified a file"))
+api.nvim_exec_autocmds("CursorMoved", { buffer = log })
+check_highlight(4, 4)
+key("<Up>")
+assert(vim.fn.line(".") == 1)
+api.nvim_win_set_cursor(0, { 2, 0 })
+api.nvim_exec_autocmds("CursorMoved", { buffer = log })
+check_highlight(1, 3)
+key("<Down>")
+assert(api.nvim_get_current_line():find("modified a file"))
+key("k")
+assert(vim.fn.line(".") == 1)
+key("2j")
+assert(vim.fn.getline(vim.fn.line(".") + 1):find("First change"))
+key("99k")
+assert(vim.fn.line(".") == 1)
+api.nvim_win_set_cursor(0, { 2, 0 })
+key("<Tab>")
 assert(not contents():find("modified a file"))
+check_highlight(1, 2)
+key("j")
+assert(vim.fn.getline(vim.fn.line(".") + 1):find("First change"))
+key("k")
+vim.o.columns = 120
 key("?")
-assert(panel():find("Commands"))
+local wide, float = panel()
+local help = vim.split(wide, "\n", { plain = true })
+assert(help[1]:find("Commands") == 2)
+assert(help[1]:find("Navigation") == 44 and help[1]:find("General") == 86)
+assert(help[2]:find("N Next") == 23)
+assert(help[2]:find("Tab         Toggle folding", 1, true) == 44)
+assert(help[2]:find("Bksp Refresh log tree", 1, true) == 86)
+assert(help[3]:find("Ctrl-d/PgDn Move down page", 1, true) == 44)
+assert(help[4]:find("Ctrl-u/PgUp Move up page", 1, true) == 44)
+assert(help[#help] == "" and help[#help - 1]:find("n New"))
+vim.o.columns = 45
+api.nvim_exec_autocmds("VimResized", {})
+assert(api.nvim_win_get_width(float) == api.nvim_win_get_width(0))
+assert(panel():find(" Navigation\n Tab         Toggle folding", 1, true))
+assert(panel():find(" General\n Bksp Refresh log tree", 1, true))
+vim.o.columns = 120
+api.nvim_exec_autocmds("WinResized", {})
+assert(api.nvim_win_get_width(float) == api.nvim_win_get_width(0))
+assert(panel() == wide)
 key("<Esc>gp")
-assert(panel():find("Git push"))
+assert(panel():find("Git push") and panel():sub(-1) == "\n")
 key("<Esc>q")
 assert(panel() == "" and api.nvim_get_current_buf() == previous and not api.nvim_buf_is_valid(log))
+assert(vim.wo.number and vim.wo.relativenumber)
 
 log = open()
 assert(contents():find("modified a file"))
@@ -126,6 +184,25 @@ local function respond(title, value)
 end
 
 open()
+key("//")
+wait(function()
+  return prompt ~= nil
+end)
+-- A hidden picker may answer after its replacement has opened
+local hidden = prompt
+prompt = nil
+key("/")
+assert(panel():find("/ Target", 1, true))
+key("/")
+wait(function()
+  return prompt ~= nil
+end)
+hidden.answer(hidden.items[1], 1)
+respond("Select", "zzzzzzzz")
+wait(function()
+  return api.nvim_get_current_line():find("root()", 1, true)
+end)
+key("@")
 key("bs")
 wait(function()
   return panel():find("No matches")
