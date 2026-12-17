@@ -46,6 +46,7 @@ fn menu(highlights: &mut Highlights, lua: &Lua, tree: &CommandTree) -> Result<Ta
             "Navigation",
             entries(&[
                 ("Tab        ", "Toggle folding"),
+                ("Enter      ", "View diff"),
                 ("Ctrl-d/PgDn", "Move down page"),
                 ("Ctrl-u/PgUp", "Move up page"),
                 ("↓/j        ", "Move down"),
@@ -267,14 +268,13 @@ impl UserData for View {
             if view.tree.prefix() == [Key::Char('v')] {
                 return Ok(vec!["v".to_owned()]);
             }
-            let children = view.tree.current_children();
-            Ok(children
-                .help_groups()
-                .flat_map(|(_, entries)| {
-                    entries.iter().map(|entry| match entry.key {
-                        Key::Enter => "<CR>".to_owned(),
-                        Key::Char(c) => c.to_string(),
-                    })
+            Ok(view
+                .tree
+                .current_children()
+                .keys()
+                .map(|key| match key {
+                    Key::Enter => "<CR>".to_owned(),
+                    Key::Char(c) => c.to_string(),
                 })
                 .collect::<Vec<_>>())
         });

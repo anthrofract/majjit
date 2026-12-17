@@ -7,8 +7,9 @@ use ratatui::{
     text::{Line, Span, Text},
 };
 
-const NAVIGATION_HELP: [(&str, &str); 9] = [
+const NAVIGATION_HELP: [(&str, &str); 10] = [
     ("Tab        ", "Toggle folding"),
+    ("Enter      ", "View diff"),
     ("Ctrl-d/PgDn", "Move down page"),
     ("Ctrl-u/PgUp", "Move up page"),
     ("↓/j        ", "Move down"),

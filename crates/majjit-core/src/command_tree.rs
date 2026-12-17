@@ -34,6 +34,17 @@ impl CommandTreeNodeChildren {
         }
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.nodes.keys().copied()
+    }
+
+    fn bind(&mut self, key: Key, node: CommandTreeNode) {
+        assert!(
+            self.nodes.insert(key, node).is_none(),
+            "Duplicate keybinding {key:?}"
+        );
+    }
+
     /// Help entries grouped by heading, in binding order.
     pub fn help_groups(&self) -> impl Iterator<Item = (&'static str, &[HelpEntry])> {
         self.help
@@ -48,10 +59,7 @@ impl CommandTreeNodeChildren {
         key: Key,
         node: CommandTreeNode,
     ) {
-        assert!(
-            self.nodes.insert(key, node).is_none(),
-            "Duplicate keybinding {key:?} in group {help_group:?}"
-        );
+        self.bind(key, node);
         self.help.entry(help_group).or_default().push(HelpEntry {
             key,
             text: help_text,
@@ -1068,7 +1076,8 @@ fn build_bindings() -> CommandTreeNode {
     let view_selection = Command::View {
         mode: ViewMode::Default,
     };
-    m.action(Key::Enter, "View diff", view_selection);
+    m.children
+        .bind(Key::Enter, CommandTreeNode::new_action(view_selection));
     m.menu('v', "View", "View", |m| {
         m.cmd('v', "Selection", view_selection);
         m.cmd(
