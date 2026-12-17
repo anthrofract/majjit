@@ -263,12 +263,13 @@ local function open(start, panel_factory, run, diff_factory)
           view:answer(value, index)
         end
       end
+      local title = prompt.title .. ": "
       if prompt.items then
-        vim.ui.select(prompt.items, { prompt = prompt.title }, function(_, index)
+        vim.ui.select(prompt.items, { prompt = title }, function(_, index)
           answer(nil, index)
         end)
       else
-        vim.ui.input({ prompt = prompt.title .. ": ", default = prompt.initial }, function(value)
+        vim.ui.input({ prompt = title, default = prompt.initial }, function(value)
           answer(value)
         end)
       end
