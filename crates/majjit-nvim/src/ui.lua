@@ -45,7 +45,7 @@ end
 local function open_diff(diff)
   local ok, difft = pcall(require, "difftastic-nvim")
   if not ok then
-    vim.notify("Majjit: vv requires difftastic.nvim", vim.log.levels.ERROR)
+    vim.notify("Majjit: viewing diffs requires difftastic.nvim", vim.log.levels.ERROR)
     return
   end
 

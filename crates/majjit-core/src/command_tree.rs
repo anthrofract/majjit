@@ -1065,14 +1065,12 @@ fn build_bindings() -> CommandTreeNode {
         );
     });
 
+    let view_selection = Command::View {
+        mode: ViewMode::Default,
+    };
+    m.action(Key::Enter, "View diff", view_selection);
     m.menu('v', "View", "View", |m| {
-        m.cmd(
-            'v',
-            "Selection",
-            Command::View {
-                mode: ViewMode::Default,
-            },
-        );
+        m.cmd('v', "Selection", view_selection);
         m.cmd(
             'f',
             "From selection to @",
@@ -1206,7 +1204,7 @@ mod tests {
             } else {
                 tree.clear();
             }
-            assert!(tree.press(Key::Enter).is_none());
+            assert!(!tree.is_pending());
         }
     }
 
