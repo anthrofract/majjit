@@ -2,7 +2,7 @@ mod effects;
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, NodeId, NodeKind, OperationMonitor, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, NodeId, OperationMonitor, Request, Worker, WorkerEvent,
     command::{Command, ViewMode},
     command_tree::{CommandTree, Key},
     prompt::{Answer, PromptKind},
@@ -126,14 +126,8 @@ impl View {
             update.set("repository", session.repository())?;
             update.set("revset", session.revset())?;
             self.rows.clear();
-            let nodes = session.visible_nodes().map(|mut node| {
-                if node.id.kind() == NodeKind::File {
-                    node.folded = None;
-                }
-                node
-            });
             let mut row = 3; // Header and blank line precede the first node
-            let lines = render::log(nodes).flat_map(|(id, lines)| {
+            let lines = render::log(session.visible_nodes()).flat_map(|(id, lines)| {
                 self.rows.push((row, id));
                 row += lines.len();
                 lines
@@ -180,9 +174,6 @@ impl View {
         };
         let node = Self::node_at(&self.rows, row);
         let command = match key.as_str() {
-            "l" | "<Right>" | "<Tab>" if node.is_none_or(|id| id.kind() != NodeKind::Commit) => {
-                return Ok(None);
-            }
             "l" | "<Right>" => Command::MoveIn,
             "<Tab>" => Command::ToggleLogListFold,
             "h" | "<Left>" => Command::MoveOut,

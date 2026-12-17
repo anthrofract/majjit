@@ -22,24 +22,27 @@ local function wake()
 end
 
 local function open_file(win, file)
-  if not file.contents then
-    local buf = vim.fn.bufadd(file.path)
+  local buf
+  if file.contents then
+    buf = api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+    api.nvim_buf_set_name(buf, ("majjit://%s/%d/%s"):format(file.commit, buf, file.path))
+    local lines = vim.split(file.contents, "\n", { plain = true })
+    if lines[#lines] == "" then
+      table.remove(lines)
+    end
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+    vim.bo[buf].readonly = true
+    vim.bo[buf].filetype = vim.filetype.match({ filename = file.path, buf = buf }) or ""
+  else
+    buf = vim.fn.bufadd(file.path)
     vim.bo[buf].buflisted = true
-    api.nvim_win_set_buf(win, buf)
-    return
   end
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "wipe"
-  api.nvim_buf_set_name(buf, ("majjit://%s/%d/%s"):format(file.commit, buf, file.path))
-  local lines = vim.split(file.contents, "\n", { plain = true })
-  if lines[#lines] == "" then
-    table.remove(lines)
-  end
-  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].readonly = true
-  vim.bo[buf].filetype = vim.filetype.match({ filename = file.path, buf = buf }) or ""
   api.nvim_win_set_buf(win, buf)
+  if file.line then
+    api.nvim_win_set_cursor(win, { math.min(file.line, api.nvim_buf_line_count(buf)), 0 })
+  end
 end
 
 local function open_diff(diff)

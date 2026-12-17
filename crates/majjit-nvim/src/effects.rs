@@ -3,19 +3,22 @@ use mlua::{Error, Lua, Result, Table};
 
 pub(super) fn file(lua: &Lua, file: FileToOpen, reply: Reply<()>) -> Result<Table> {
     let data = lua.create_table()?;
-    match file {
-        FileToOpen::WorkingCopy { path, .. } => data.set("path", path)?,
+    let (path, line) = match file {
+        FileToOpen::WorkingCopy { path, line } => (path, line),
         FileToOpen::Revision {
             path,
             commit_id,
             contents,
+            line,
             ..
         } => {
-            data.set("path", path)?;
             data.set("commit", commit_id.as_ref())?;
             data.set("contents", contents)?;
+            (path, line)
         }
-    }
+    };
+    data.set("path", path)?;
+    data.set("line", line)?;
     let mut reply = Some(reply);
     let update = lua.create_table()?;
     update.set("file", data)?;
