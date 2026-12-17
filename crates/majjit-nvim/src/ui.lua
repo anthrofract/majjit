@@ -297,6 +297,7 @@ local function open(start, panel_factory, run)
     map(key)
   end
   bindings()
+  vim.keymap.set("n", "<LeftRelease>", "<LeftRelease>0", opts)
   for _, key in ipairs({ "<RightMouse>", "<2-RightMouse>", "<3-RightMouse>", "<4-RightMouse>", "<2-LeftMouse>" }) do
     vim.keymap.set("n", key, function()
       local mouse = vim.fn.getmousepos()
