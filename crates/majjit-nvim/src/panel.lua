@@ -30,7 +30,7 @@ local function columns(groups, width)
 
       local offset = append(top, heading)
       if heading ~= "" then
-        marks[#marks + 1] = { top - 1, offset, offset + #heading, "Title" }
+        marks[#marks + 1] = { top - 1, offset, offset + #heading, "MajjitLabel" }
       end
       for i = first, last do
         local row = top + 1 + i - first
