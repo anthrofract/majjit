@@ -1,10 +1,38 @@
 # Majjit
 
-A Rust TUI to manipulate the [Jujutsu](https://github.com/jj-vcs/jj) DAG.
+A Rust TUI and Neovim plugin to manipulate the [Jujutsu](https://github.com/jj-vcs/jj) DAG.
 
 Inspired by the great UX of [Magit](https://magit.vc/).
 
 Once you run the program you can press `?` to show the help info. Most of the commands you can see by running `jj help` in the terminal are implemented.
+
+## Neovim plugin
+
+Add `majjit.url = "github:anthrofract/majjit";` to your flake inputs and make sure `jj` is on Neovim's `PATH`. With Nixvim:
+
+```nix
+programs.nixvim = {
+  extraPlugins = [
+    inputs.majjit.packages.${pkgs.stdenv.hostPlatform.system}.majjit-nvim
+  ];
+  keymaps = [
+    {
+      mode = "n";
+      key = "<leader>jj";
+      action = "<cmd>lua require('majjit').open()<CR>";
+      options.desc = "Open Majjit";
+    }
+  ];
+};
+```
+
+`require("majjit").open()` opens the workspace at Neovim's current directory in the current window. `q` returns to the previous buffer. Leaving the last window displaying Majjit discards the session.
+
+- Move the cursor with normal Neovim motions. Commands act on the change or file under the cursor.
+- Press `Tab` to toggle changed files, `l` to enter a change, `h` to fold its parent from a file, and `o` to open a file. Historical files open read-only. Diff viewing isn't supported in the plugin.
+- Press `?` for help. The TUI command keys take precedence over normal mappings in this buffer. `Esc` dismisses the menu or command output. Use `Ctrl-f` and `Ctrl-b` to scroll the panel.
+- Prompts use `vim.ui.input` and `vim.ui.select`. Pickers only accept listed choices.
+- Interactive commands run in a temporary terminal split. If `jj` uses Neovim as its editor, this opens a nested instance.
 
 ## Screenshots
 
@@ -83,7 +111,7 @@ Once you run the program you can press `?` to show the help info. Most of the co
 
 Plus a custom command (`C`) to run arbitrary `jj` commands.
 
-## Installation
+## TUI installation
 
 With cargo: 
 ```sh
