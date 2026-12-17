@@ -40,6 +40,16 @@ local function open_file(win, file)
   api.nvim_win_set_buf(win, buf)
 end
 
+local function open_diff(diff)
+  local ok, difft = pcall(require, "difftastic-nvim")
+  if not ok then
+    vim.notify("Majjit: vv requires difftastic.nvim", vim.log.levels.ERROR)
+    return
+  end
+
+  difft.open(diff.change, { file = diff.path })
+end
+
 local function open(view, panel_factory, run)
   local previous = api.nvim_get_current_buf()
   local buf = api.nvim_create_buf(false, true)
@@ -123,7 +133,9 @@ local function open(view, panel_factory, run)
     end
     bindings()
     panel(update.panel, win)
-    if update.file then
+    if update.diff then
+      open_diff(update.diff)
+    elseif update.file then
       local ok, err = pcall(open_file, win, update.file)
       if views[buf] then
         update.reply(ok, err)

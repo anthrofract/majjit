@@ -3,8 +3,8 @@ mod text;
 
 use majjit_core::{
     DEFAULT_REVSET, NodeId, NodeKind, OperationMonitor, Request, Worker, WorkerEvent,
-    command::Command,
-    command_tree::{CommandTree, CommandTreeNodeChildren, Key},
+    command::{Command, ViewMode},
+    command_tree::{CommandTree, Key},
     prompt::{Answer, PromptKind},
     render,
 };
@@ -21,22 +21,21 @@ struct View {
     help: bool,
 }
 
-fn menu(
-    highlights: &mut Highlights,
-    lua: &Lua,
-    children: &CommandTreeNodeChildren,
-    root: bool,
-) -> Result<Table> {
+fn menu(highlights: &mut Highlights, lua: &Lua, tree: &CommandTree) -> Result<Table> {
     let groups = lua.create_table()?;
     let mut add = |heading: &str, entries| -> Result<()> {
         let group = highlights.text(lua, entries)?;
         group.set("heading", heading)?;
         groups.raw_push(group)
     };
-    for (heading, entries) in render::help_groups(children) {
-        add(heading, entries)?;
+    if tree.prefix() == [Key::Char('v')] {
+        add("View", vec![render::help_entry("v", "Selection")])?;
+    } else {
+        for (heading, entries) in render::help_groups(tree.current_children()) {
+            add(heading, entries)?;
+        }
     }
-    if root {
+    if !tree.is_pending() {
         let entries = |items: &[(&str, &str)]| {
             items
                 .iter()
@@ -166,15 +165,7 @@ impl View {
         } else if let Some(info) = session.info() {
             update.set("panel", self.highlights.text(lua, render::info(info))?)?;
         } else if self.help || self.tree.is_pending() {
-            update.set(
-                "panel",
-                menu(
-                    &mut self.highlights,
-                    lua,
-                    self.tree.current_children(),
-                    !self.tree.is_pending(),
-                )?,
-            )?;
+            update.set("panel", menu(&mut self.highlights, lua, &self.tree)?)?;
         }
         update.set("ignore_immutable", session.ignore_immutable())?;
         Ok(update)
@@ -223,19 +214,34 @@ impl View {
                 command
             }
         };
-        if matches!(
-            command,
-            Command::View { .. } | Command::Interdiff { .. } | Command::Evolog { patch: true }
-        ) {
-            session.clear();
-            session.show_message("Diff viewing is not supported");
-            return self.sync(lua).map(Some);
-        }
         if let Some(node) = node
             && session.selected() != Some(node)
             && !session.select(node.clone())
         {
             return Ok(None);
+        }
+        match command {
+            Command::View {
+                mode: ViewMode::Default,
+            } => {
+                session.clear();
+                let Some(change_id) = session.get_selected_change_id() else {
+                    session.show_message("Invalid selection");
+                    return self.sync(lua).map(Some);
+                };
+                let diff = lua.create_table()?;
+                diff.set("change", change_id)?;
+                diff.set("path", node.and_then(NodeId::file_path))?;
+                let update = self.sync(lua)?;
+                update.set("diff", diff)?;
+                return Ok(Some(update));
+            }
+            Command::View { .. } | Command::Interdiff { .. } | Command::Evolog { patch: true } => {
+                session.clear();
+                session.show_message("This diff mode is not supported");
+                return self.sync(lua).map(Some);
+            }
+            _ => {}
         }
         if session.is_local(&command) {
             session.dispatch_local(command).map_err(Error::runtime)?;
@@ -256,6 +262,9 @@ impl UserData for View {
             Ok(())
         });
         methods.add_method("bindings", |_, view, ()| {
+            if view.tree.prefix() == [Key::Char('v')] {
+                return Ok(vec!["v".to_owned()]);
+            }
             let children = view.tree.current_children();
             Ok(children
                 .help_groups()
