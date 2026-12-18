@@ -390,8 +390,47 @@ local function open(start, panel_factory, run, diff_factory)
       return key == "<2-LeftMouse>" and "<Tab>" or "<LeftMouse><Tab>"
     end, { buffer = buf, expr = true, remap = true })
   end
-  -- Let Neovim finish the click before moving the cursor
-  vim.keymap.set("n", "<LeftRelease>", "<LeftRelease><Plug>(MajjitNodeStart)", opts)
+  local dragging_chrome = false
+  api.nvim_create_autocmd("BufLeave", {
+    buffer = buf,
+    callback = function()
+      dragging_chrome = false
+    end,
+  })
+  vim.keymap.set("n", "<LeftMouse>", function()
+    dragging_chrome = vim.fn.getmousepos().line == 0
+    return "<LeftMouse>"
+  end, { buffer = buf, expr = true })
+  vim.keymap.set("n", "<LeftDrag>", function()
+    return dragging_chrome and "<LeftDrag>" or ""
+  end, { buffer = buf, expr = true })
+  vim.keymap.set("n", "<LeftRelease>", function()
+    if dragging_chrome then
+      dragging_chrome = false
+      return "<LeftRelease>"
+    end
+    return "<Plug>(MajjitNodeStart)"
+  end, { buffer = buf, expr = true })
+  for _, mod in ipairs({ "", "S-", "A-" }) do
+    for _, count in ipairs({ "", "2-", "3-", "4-" }) do
+      for _, button in ipairs({ "Left", "Right" }) do
+        if (button == "Left" and (mod ~= "" or (count ~= "" and count ~= "2-"))) or (button == "Right" and mod ~= "") then
+          local key = ("<%s%s%sMouse>"):format(mod, count, button)
+          vim.keymap.set("n", key, function()
+            local mouse = vim.fn.getmousepos()
+            if mouse.line == 0 or api.nvim_win_get_buf(mouse.winid) ~= buf then
+              return key
+            end
+            return ""
+          end, { buffer = buf, expr = true })
+        end
+        if mod ~= "" or count ~= "" or button ~= "Left" then
+          vim.keymap.set("n", ("<%s%s%sDrag>"):format(mod, count, button), "<Nop>", opts)
+          vim.keymap.set("n", ("<%s%s%sRelease>"):format(mod, count, button), "<Nop>", opts)
+        end
+      end
+    end
+  end
   for key, delta in pairs({ j = 1, k = -1, ["<Down>"] = 1, ["<Up>"] = -1, ["<Plug>(MajjitNodeStart)"] = 0 }) do
     vim.keymap.set("n", key, function()
       begin_command()
