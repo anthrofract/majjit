@@ -458,6 +458,25 @@ wait(function()
 end)
 assert(api.nvim_get_current_line() == context)
 open()
+
+local difft = require("difftastic-nvim")
+local orig_open, opened = difft.open, nil
+difft.open = function(revset, opts)
+  opened = { revset = revset, opts = opts }
+end
+local change = jj("log", "-r", "@", "--no-graph", "-T", "change_id.short(8)")
+local branch = ("fork_point(trunk()|%s)..%s"):format(change, change)
+key("v")
+assert(panel():find("v Selection", 1, true) and panel():find("m From trunk fork point", 1, true))
+key("m")
+assert(opened.revset == branch and vim.deep_equal(opened.opts, { file = "fixture.lua", line = 9, side = "new" }))
+api.nvim_win_set_cursor(0, { diff_row("5  ", removed), 0 })
+key("vm")
+assert(opened.revset == branch and vim.deep_equal(opened.opts, { file = "fixture.lua" }))
+key("@vm")
+assert(opened.revset == branch and vim.deep_equal(opened.opts, {}))
+difft.open = orig_open
+
 key("q")
 
 jj("config", "set", "--repo", "snapshot.auto-track", "none()")

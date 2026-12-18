@@ -1089,7 +1089,7 @@ fn build_bindings() -> CommandTreeNode {
         );
         m.cmd(
             'm',
-            "From trunk to selection",
+            "From trunk fork point",
             Command::View {
                 mode: ViewMode::FromTrunkToSelection,
             },

@@ -186,6 +186,22 @@ fn a_saved_file_is_squashed_into_another_revision_after_folding() -> Result<()> 
 }
 
 #[test]
+fn view_from_trunk_to_selection_uses_fork_point() -> Result<()> {
+    let mut session = fixture()?;
+    dispatch(
+        &mut session,
+        Command::View {
+            mode: ViewMode::FromTrunkToSelection,
+        },
+    )?;
+    assert_eq!(
+        queued_command(&session),
+        "diff --from fork_point(local_trunk()|qpzmwktr) --to qpzmwktr"
+    );
+    Ok(())
+}
+
+#[test]
 fn view_from_selection_to_destination_preserves_saved_file_path() -> Result<()> {
     let mut session = fixture()?;
     dispatch(&mut session, Command::MoveIn)?;

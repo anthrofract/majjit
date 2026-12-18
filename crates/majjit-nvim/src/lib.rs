@@ -31,7 +31,13 @@ fn menu(highlights: &mut Highlights, lua: &Lua, tree: &CommandTree) -> Result<Ta
         groups.raw_push(group)
     };
     if tree.prefix() == [Key::Char('v')] {
-        add("View", vec![render::help_entry("v", "Selection")])?;
+        add(
+            "View",
+            vec![
+                render::help_entry("v", "Selection"),
+                render::help_entry("m", "From trunk fork point"),
+            ],
+        )?;
     } else {
         for (heading, entries) in render::help_groups(tree.current_children()) {
             add(heading, entries)?;
@@ -243,7 +249,7 @@ impl View {
         }
         match command {
             Command::View {
-                mode: ViewMode::Default,
+                mode: mode @ (ViewMode::Default | ViewMode::FromTrunkToSelection),
             } => {
                 session.clear();
                 let Some(change_id) = session.get_selected_change_id() else {
@@ -251,15 +257,28 @@ impl View {
                     return self.sync(lua).map(Some);
                 };
                 let diff = lua.create_table()?;
-                diff.set("change", change_id)?;
+                if mode == ViewMode::FromTrunkToSelection {
+                    diff.set(
+                        "revset",
+                        format!("fork_point(trunk()|{change_id})..{change_id}"),
+                    )?;
+                } else {
+                    diff.set("revset", change_id)?;
+                }
                 diff.set("path", node.and_then(NodeId::file_path))?;
                 if let Some(line) = session.selected_diff_line() {
-                    let (number, side) = match line {
-                        DiffLine::Old(n) => (n, "old"),
-                        DiffLine::New(n) => (n, "new"),
-                    };
-                    diff.set("line", number)?;
-                    diff.set("side", side)?;
+                    match (mode, line) {
+                        (_, DiffLine::New(n)) => {
+                            diff.set("line", n)?;
+                            diff.set("side", "new")?;
+                        }
+                        (ViewMode::Default, DiffLine::Old(n)) => {
+                            diff.set("line", n)?;
+                            diff.set("side", "old")?;
+                        }
+                        (ViewMode::FromTrunkToSelection, DiffLine::Old(_)) => {}
+                        _ => unreachable!(),
+                    }
                 }
                 let update = self.sync(lua)?;
                 update.set("diff", diff)?;
@@ -292,7 +311,7 @@ impl UserData for View {
         });
         methods.add_method("bindings", |_, view, ()| {
             if view.tree.prefix() == [Key::Char('v')] {
-                return Ok(vec!["v".to_owned()]);
+                return Ok(vec!["v".to_owned(), "m".to_owned()]);
             }
             Ok(view
                 .tree

@@ -1390,8 +1390,9 @@ impl Session {
                 let Some(to_change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
                 };
+                let from = format!("fork_point(local_trunk()|{to_change_id})");
                 JjEffect::jj_diff_from_to(
-                    "local_trunk()",
+                    &from,
                     to_change_id,
                     self.get_selected_file_path(),
                     self.global_args.clone(),
