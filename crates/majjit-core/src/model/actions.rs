@@ -1347,68 +1347,22 @@ impl Session {
     }
 
     fn jj_view(&mut self, mode: ViewMode) -> Result<()> {
-        let cmd = match mode {
-            ViewMode::Default => {
-                let Some(change_id) = self.get_selected_change_id() else {
-                    return self.invalid_selection();
-                };
-                match self.get_selected_file_path() {
-                    Some(file_path) => {
-                        JjEffect::jj_diff_file(change_id, file_path, self.global_args.clone())
-                    }
-                    None => JjEffect::jj_show(change_id, self.global_args.clone()),
+        let Some(view) = self.view_target(mode) else {
+            return self.invalid_selection();
+        };
+        let cmd = match view.target {
+            super::DiffTarget::Revset(change_id) => match view.file {
+                Some(file_path) => {
+                    JjEffect::jj_diff_file(&change_id, &file_path, self.global_args.clone())
                 }
-            }
-            ViewMode::FromSelection => {
-                let Some(from_change_id) = self.get_selected_change_id() else {
-                    return self.invalid_selection();
-                };
-                JjEffect::jj_diff_from_to(
-                    from_change_id,
-                    "@",
-                    self.get_selected_file_path(),
-                    self.global_args.clone(),
-                )
-            }
-            ViewMode::FromSelectionToDestination => {
-                let (Some(from_change_id), Some(to_change_id)) =
-                    (self.get_saved_change_id(), self.get_selected_change_id())
-                else {
-                    return self.invalid_selection();
-                };
-                let file = self
-                    .get_selected_file_path()
-                    .or_else(|| self.get_saved_file_path());
-                JjEffect::jj_diff_from_to(
-                    from_change_id,
-                    to_change_id,
-                    file,
-                    self.global_args.clone(),
-                )
-            }
-            ViewMode::FromTrunkToSelection => {
-                let Some(to_change_id) = self.get_selected_change_id() else {
-                    return self.invalid_selection();
-                };
-                let from = format!("fork_point(local_trunk()|{to_change_id})");
-                JjEffect::jj_diff_from_to(
-                    &from,
-                    to_change_id,
-                    self.get_selected_file_path(),
-                    self.global_args.clone(),
-                )
-            }
-            ViewMode::ToSelection => {
-                let Some(to_change_id) = self.get_selected_change_id() else {
-                    return self.invalid_selection();
-                };
-                JjEffect::jj_diff_from_to(
-                    "@",
-                    to_change_id,
-                    self.get_selected_file_path(),
-                    self.global_args.clone(),
-                )
-            }
+                None => JjEffect::jj_show(&change_id, self.global_args.clone()),
+            },
+            super::DiffTarget::Range { from, to } => JjEffect::jj_diff_from_to(
+                &from,
+                &to,
+                view.file.as_deref(),
+                self.global_args.clone(),
+            ),
         };
         self.queue_jj_command(cmd)
     }

@@ -14,9 +14,22 @@ local function start(done, work)
     end
 end
 
+local LOCAL_TRUNK =
+    [[revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())']]
+
 local function jj(view, args, env)
-    local cmd = { "jj", "--ignore-working-copy", "--at-op", view.operation, "--color=never" }
-    local result = async.await(3, vim.system, vim.list_extend(cmd, args), { cwd = view.cwd, env = env })
+    local cmd = vim.list_extend({ "jj", "--ignore-working-copy", "--at-op", view.operation, "--color=never" }, args)
+    -- Keep all --config flags after the subcommand (clap replaces pre-subcommand values)
+    local at = #cmd + 1
+    for i, arg in ipairs(cmd) do
+        if arg == "--" then
+            at = i
+            break
+        end
+    end
+    table.insert(cmd, at, LOCAL_TRUNK)
+    table.insert(cmd, at, "--config")
+    local result = async.await(3, vim.system, cmd, { cwd = view.cwd, env = env })
     if result.signal ~= 0 then error("jj terminated by signal " .. result.signal, 0) end
     if result.code ~= 0 then error(vim.trim(result.stderr), 0) end
     return result.stdout
@@ -90,21 +103,21 @@ end
 local function read_side(view, path, side, symlink)
     if view.merged or symlink then
         -- file show needs a single revision and skips symbolic links
-        return run_tool(view, {
-            "diff",
-            "-r",
-            view.revset,
-            "--config",
-            'merge-tools.cat.diff-invocation-mode="file-by-file"',
-            "--config",
-            'merge-tools.cat.diff-args=["$' .. side .. '"]',
-            "--tool",
-            "cat",
-            "--",
-            path,
-        })
+        return run_tool(
+            view,
+            snapshot.diff_cmd(view.target, {
+                "--config",
+                'merge-tools.cat.diff-invocation-mode="file-by-file"',
+                "--config",
+                'merge-tools.cat.diff-args=["$' .. side .. '"]',
+                "--tool",
+                "cat",
+                "--",
+                path,
+            })
+        )
     end
-    local rev = side == "left" and "roots(" .. view.revset .. ")-" or "heads(" .. view.revset .. ")"
+    local rev = side == "left" and view.target.left or view.target.right
     return jj(view, { "file", "show", "-r", rev, "--", path })
 end
 
@@ -117,7 +130,7 @@ local function loaders(view, entry)
     local function render(text)
         local json
         if compare or (view.overrides and not entry.symlink) then
-            json = run_tool(view, { "diff", "-r", view.revset, "--tool", "difft", "--", path }, {
+            json = run_tool(view, snapshot.diff_cmd(view.target, { "--tool", "difft", "--", path }), {
                 DFT_UNSTABLE = "yes",
                 DFT_DISPLAY = "json",
                 DFT_OVERRIDE = text and "*:text" or nil,
@@ -161,15 +174,15 @@ local function diff_live(view, entry, new_text, done)
 end
 
 -- Pin every later jj call to the current operation
-local function open(revset, cwd)
-    local view = { revset = revset, cwd = cwd, operation = "@" }
+local function open(spec, cwd)
+    local view = { target = snapshot.target(spec), cwd = cwd, operation = "@" }
     view.operation = vim.trim(jj(view, { "op", "log", "-G", "-n1", "-T", "id" }))
     return view
 end
 
 local function list(view, fileset)
     local tasks, outputs = {}, {}
-    for key, args in pairs(snapshot.commands(view.revset, fileset)) do
+    for key, args in pairs(snapshot.commands(view.target, fileset)) do
         tasks[key] = async.run(jj, view, args)
     end
     for key, task in pairs(tasks) do
@@ -187,9 +200,9 @@ local function list(view, fileset)
     return files
 end
 
-function M.start_diff(revset, cwd, previous, done)
+function M.start_diff(target, cwd, previous, done)
     return start(done, function()
-        local view = open(revset, cwd)
+        local view = open(target, cwd)
         if view.operation == previous then return { unchanged = true } end
 
         local files = list(view)
@@ -201,17 +214,17 @@ function M.start_diff(revset, cwd, previous, done)
     end)
 end
 
--- Load the structural diff of one workspace-root-relative path changed by revset
-function M.load_file(revset, cwd, path, done)
+-- Load the structural diff of one workspace-root-relative path changed by target
+function M.load_file(target, cwd, path, done)
     return start(done, function()
-        local view = open(revset, cwd)
+        local view = open(target, cwd)
         for _, entry in ipairs(list(view, pattern(path))) do
             if entry.path == path then
                 local structural = loaders(view, entry)
                 return structural()
             end
         end
-        error(("%s has no changes in %s"):format(vim.inspect(path), revset), 0)
+        error(("%s has no changes in %s"):format(vim.inspect(path), view.target.label), 0)
     end)
 end
 

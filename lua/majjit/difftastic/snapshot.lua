@@ -14,43 +14,64 @@ local STATUSES = {
     renamed = "created",
 }
 
+function M.target(spec)
+    if type(spec) == "table" then
+        local from, to = spec.from or "@", spec.to or "@"
+        return {
+            args = { "--from", from, "--to", to },
+            left = from,
+            right = to,
+            heading = "Range",
+            label = from .. " → " .. to,
+            is_range = true,
+        }
+    end
+    return {
+        args = { "-r", spec },
+        left = ("roots(%s)-"):format(spec),
+        right = ("heads(%s)"):format(spec),
+        heading = "Revset",
+        label = spec,
+        is_range = false,
+    }
+end
+
+function M.diff_cmd(target, extra)
+    local cmd = vim.list_extend({ "diff" }, target.args)
+    return vim.list_extend(cmd, extra)
+end
+
 -- A fileset limits the listing to its files and skips change counts
-function M.commands(revset, fileset)
+function M.commands(target, fileset)
     local commands = {
-        metadata = { "diff", "-r", revset, "-T", FILES_TEMPLATE },
-        -- A single base and head give two distinct commits. Count root() as the empty base.
-        endpoints = {
-            "log",
-            "-G",
-            "-n3",
-            "-r",
-            ("coalesce(roots(%s)-, root()) | heads(%s)"):format(revset, revset),
-            "-T",
-            '"."',
-        },
+        metadata = M.diff_cmd(target, { "-T", FILES_TEMPLATE }),
         heads = {
             "log",
             "-G",
             "-n2",
             "-r",
-            ("heads(%s)"):format(revset),
+            target.right,
             "-T",
             'if(current_working_copy, "1", "0") ++ "\\n"',
         },
     }
+    if not target.is_range then
+        -- A single base and head give two distinct commits. Count root() as the empty base.
+        commands.endpoints = {
+            "log",
+            "-G",
+            "-n3",
+            "-r",
+            ("coalesce(%s, root()) | %s"):format(target.left, target.right),
+            "-T",
+            '"."',
+        }
+    end
     if fileset then
         vim.list_extend(commands.metadata, { "--", fileset })
     else
-        commands.patch = {
-            "diff",
-            "-r",
-            revset,
-            "--git",
-            "--context",
-            "0",
-            "--config",
-            "diff.git.show-path-prefix=true",
-        }
+        commands.patch =
+            M.diff_cmd(target, { "--git", "--context", "0", "--config", "diff.git.show-path-prefix=true" })
     end
     return commands
 end
@@ -115,7 +136,7 @@ function M.parse(outputs)
         }
     end
     if patch and pos <= #patch then error("jj patch contains files missing from the file list", 0) end
-    return files, #outputs.endpoints > 2, outputs.heads == "1\n"
+    return files, outputs.endpoints ~= nil and #outputs.endpoints > 2, outputs.heads == "1\n"
 end
 
 return M

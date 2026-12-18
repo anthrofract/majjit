@@ -3,6 +3,7 @@ local M = {}
 
 local NuiTree = require("nui.tree")
 local NuiLine = require("nui.line")
+local snapshot = require("majjit.difftastic.snapshot")
 
 local MIN_WIDTH = 16
 local DEFAULT_ICON = ""
@@ -173,9 +174,10 @@ local function render_header(state, total_add, total_del)
     local title, range, stats = NuiLine(), NuiLine(), NuiLine()
     title:append("Difftastic", "DifftTreeTitle")
 
-    range:append("Revset", "DifftTreeMuted")
+    local target = snapshot.target(state.target)
+    range:append(target.heading, "DifftTreeMuted")
     range:append("  ")
-    range:append(vim.fn.strtrans(state.revset), "DifftTreeRange")
+    range:append(vim.fn.strtrans(target.label), "DifftTreeRange")
 
     stats:append("~" .. #state.files, "DiffChanged")
     stats:append(" ")

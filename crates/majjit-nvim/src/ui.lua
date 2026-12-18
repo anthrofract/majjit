@@ -85,7 +85,7 @@ local function open_file(win, file)
 end
 
 local function open_diff(diff)
-  require("majjit.difftastic").open(diff.revset, { file = diff.path, line = diff.line, side = diff.side })
+  require("majjit.difftastic").open(diff.target, { file = diff.path, line = diff.line, side = diff.side })
 end
 
 local function draw_header(buf, repository, revset, ignore_immutable)

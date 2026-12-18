@@ -2,7 +2,8 @@ mod effects;
 mod text;
 
 use majjit_core::{
-    DEFAULT_REVSET, DiffLine, NodeId, NodeKind, OperationMonitor, Request, Worker, WorkerEvent,
+    DEFAULT_REVSET, DiffLine, DiffTarget, NodeId, NodeKind, OperationMonitor, Request, Worker,
+    WorkerEvent,
     command::{Command, ViewMode},
     command_tree::{CommandTree, Key},
     prompt::{Answer, PromptKind},
@@ -30,18 +31,8 @@ fn menu(highlights: &mut Highlights, lua: &Lua, tree: &CommandTree) -> Result<Ta
         group.set("heading", heading)?;
         groups.raw_push(group)
     };
-    if tree.prefix() == [Key::Char('v')] {
-        add(
-            "View",
-            vec![
-                render::help_entry("v", "Selection"),
-                render::help_entry("m", "From trunk fork point"),
-            ],
-        )?;
-    } else {
-        for (heading, entries) in render::help_groups(tree.current_children()) {
-            add(heading, entries)?;
-        }
+    for (heading, entries) in render::help_groups(tree.current_children()) {
+        add(heading, entries)?;
     }
     if !tree.is_pending() {
         let entries = |items: &[(&str, &str)]| {
@@ -248,26 +239,31 @@ impl View {
             return Ok(None);
         }
         match command {
-            Command::View {
-                mode: mode @ (ViewMode::Default | ViewMode::FromTrunkToSelection),
-            } => {
+            Command::View { mode } => {
+                let view = session.view_target(mode);
+                let line = session.selected_diff_line();
                 session.clear();
-                let Some(change_id) = session.get_selected_change_id() else {
+                let Some(view) = view else {
                     session.show_message("Invalid selection");
                     return self.sync(lua).map(Some);
                 };
                 let diff = lua.create_table()?;
-                if mode == ViewMode::FromTrunkToSelection {
-                    diff.set(
-                        "revset",
-                        format!("fork_point(trunk()|{change_id})..{change_id}"),
-                    )?;
-                } else {
-                    diff.set("revset", change_id)?;
+                match view.target {
+                    DiffTarget::Revset(revset) => diff.set("target", revset)?,
+                    DiffTarget::Range { from, to } => {
+                        let range = lua.create_table()?;
+                        range.set("from", from)?;
+                        range.set("to", to)?;
+                        diff.set("target", range)?;
+                    }
                 }
-                diff.set("path", node.and_then(NodeId::file_path))?;
-                if let Some(line) = session.selected_diff_line() {
+                diff.set("path", view.file)?;
+                if let Some(line) = line {
                     match (mode, line) {
+                        (ViewMode::FromSelection, DiffLine::New(n)) => {
+                            diff.set("line", n)?;
+                            diff.set("side", "old")?;
+                        }
                         (_, DiffLine::New(n)) => {
                             diff.set("line", n)?;
                             diff.set("side", "new")?;
@@ -276,15 +272,14 @@ impl View {
                             diff.set("line", n)?;
                             diff.set("side", "old")?;
                         }
-                        (ViewMode::FromTrunkToSelection, DiffLine::Old(_)) => {}
-                        _ => unreachable!(),
+                        (_, DiffLine::Old(_)) => {}
                     }
                 }
                 let update = self.sync(lua)?;
                 update.set("diff", diff)?;
                 return Ok(Some(update));
             }
-            Command::View { .. } | Command::Interdiff { .. } | Command::Evolog { patch: true } => {
+            Command::Interdiff { .. } | Command::Evolog { patch: true } => {
                 session.clear();
                 session.show_message("This diff mode is not supported");
                 return self.sync(lua).map(Some);
@@ -310,9 +305,6 @@ impl UserData for View {
             Ok(())
         });
         methods.add_method("bindings", |_, view, ()| {
-            if view.tree.prefix() == [Key::Char('v')] {
-                return Ok(vec!["v".to_owned(), "m".to_owned()]);
-            }
             Ok(view
                 .tree
                 .current_children()

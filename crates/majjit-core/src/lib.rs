@@ -14,7 +14,9 @@ pub use log_tree::{
     DiffLine, DiffStat, FileStatus, NodeContent, NodeId, NodeKind, SourceLine, VisibleNode,
 };
 
-pub use model::{Changes, CommandOutput, DEFAULT_REVSET, FileToOpen, Info, Session};
+pub use model::{
+    Changes, CommandOutput, DEFAULT_REVSET, DiffTarget, FileToOpen, Info, Session, ViewTarget,
+};
 pub use op_heads::OperationMonitor;
 pub use shell_out::{CommandResult, JjCommandSpec, JjEffect};
 

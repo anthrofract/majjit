@@ -468,14 +468,14 @@ local function attach(state)
 end
 
 --- Load one file's inline hunks without opening a view.
---- @param revset string
+--- @param target string|{ from?: string, to?: string }
 --- @param opts { file: string, cwd?: string } Workspace-relative path and directory for jj
 --- @param done fun(result: table|nil, err: string|nil)
 --- @return function cancel
-function M.inline(revset, opts, done)
+function M.inline(target, opts, done)
     if not M.config then M.setup() end
     local backend = require("majjit.difftastic.backend")
-    return backend.load_file(revset, opts.cwd or vim.fn.getcwd(), opts.file, function(file, err)
+    return backend.load_file(target, opts.cwd or vim.fn.getcwd(), opts.file, function(file, err)
         if err then return done(nil, err) end
         local ok, result = pcall(diff.hunks, file, M.config.highlight_mode)
         if not ok then return done(nil, tostring(result)) end
@@ -483,10 +483,10 @@ function M.inline(revset, opts, done)
     end)
 end
 
---- Open the diff for a jj revset, defaulting to the working-copy commit.
---- @param revset? string
+--- Open the diff for a jj revset or { from, to } range, defaulting to the working-copy commit.
+--- @param target? string|{ from?: string, to?: string }
 --- @param opts? { layout?: "inline"|"split", file?: string, line?: integer, side?: "old"|"new" } Workspace-relative file and 1-based source line
-function M.open(revset, opts)
+function M.open(target, opts)
     if M.state.diff_tabpage then M.close() end
 
     local cwd = vim.fn.getcwd()
@@ -498,7 +498,7 @@ function M.open(revset, opts)
 
     if not M.config then M.setup() end
     local backend = require("majjit.difftastic.backend")
-    local state = { files = {}, root = root, cwd = cwd, revset = revset or "@", config = M.config }
+    local state = { files = {}, root = root, cwd = cwd, target = target or "@", config = M.config }
     state.loader = Loader.new(
         state,
         backend,

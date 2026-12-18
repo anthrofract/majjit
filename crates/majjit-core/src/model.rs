@@ -1,5 +1,5 @@
 use crate::{
-    command::Command,
+    command::{Command, ViewMode},
     log_tree::{Commit, DiffLine, DiffLoader, JjLog, NodeId, NodeKind, VisibleNode},
     prompt::{Answer, Candidate, Prompt, PromptId, PromptKind},
     shell_out::{CommandResult, GlobalArgs, JjCommand, JjCommandError, JjEffect, QueuedJjCommand},
@@ -45,6 +45,18 @@ struct PendingPrompt {
 }
 
 type OnSubmit = Box<dyn FnOnce(&mut Session, String) -> Result<()> + Send>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffTarget {
+    Revset(String),
+    Range { from: String, to: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewTarget {
+    pub target: DiffTarget,
+    pub file: Option<String>,
+}
 
 #[derive(Debug)]
 pub enum FileToOpen {
@@ -191,6 +203,49 @@ impl Session {
 
     pub fn selected_diff_line(&self) -> Option<DiffLine> {
         self.jj_log.diff_line(self.selected()?)
+    }
+
+    pub fn view_target(&self, mode: ViewMode) -> Option<ViewTarget> {
+        match mode {
+            ViewMode::Default => Some(ViewTarget {
+                target: DiffTarget::Revset(self.get_selected_change_id()?.to_owned()),
+                file: self.get_selected_file_path().map(str::to_owned),
+            }),
+            ViewMode::FromSelection => Some(ViewTarget {
+                target: DiffTarget::Range {
+                    from: self.get_selected_change_id()?.to_owned(),
+                    to: "@".to_owned(),
+                },
+                file: self.get_selected_file_path().map(str::to_owned),
+            }),
+            ViewMode::ToSelection => Some(ViewTarget {
+                target: DiffTarget::Range {
+                    from: "@".to_owned(),
+                    to: self.get_selected_change_id()?.to_owned(),
+                },
+                file: self.get_selected_file_path().map(str::to_owned),
+            }),
+            ViewMode::FromSelectionToDestination => Some(ViewTarget {
+                target: DiffTarget::Range {
+                    from: self.get_saved_change_id()?.to_owned(),
+                    to: self.get_selected_change_id()?.to_owned(),
+                },
+                file: self
+                    .get_selected_file_path()
+                    .or_else(|| self.get_saved_file_path())
+                    .map(str::to_owned),
+            }),
+            ViewMode::FromTrunkToSelection => {
+                let to = self.get_selected_change_id()?.to_owned();
+                Some(ViewTarget {
+                    target: DiffTarget::Range {
+                        from: format!("fork_point(local_trunk()|{to})"),
+                        to,
+                    },
+                    file: self.get_selected_file_path().map(str::to_owned),
+                })
+            }
+        }
     }
 
     pub fn prompt(&self) -> Option<&Prompt> {

@@ -334,4 +334,18 @@ describe("diff view", function()
         assert.same({}, api.nvim_buf_get_extmarks(buf_a, -1, 0, -1, {}))
         api.nvim_buf_call(buf_a, function() assert.equals("", vim.fn.maparg("q", "n")) end)
     end)
+
+    it("opens a { from, to } range and edits live when to is @", function()
+        jj(root, "new")
+        vim.fn.writefile({ "one", "changed" }, "a file.lua")
+        jj(root, "status")
+
+        plugin.open({ from = "@-", to = "@" }, { layout = "split", file = "a file.lua" })
+        local state = plugin.state
+        assert.is_true(vim.wait(3000, function() return state.displayed ~= nil end))
+        assert.is_true(state.right_is_real)
+        assert.equals("Range  @- → @", api.nvim_buf_get_lines(state.tree_buf, 1, 2, false)[1])
+        assert.same({ "one", "two" }, state.displayed.left)
+        assert.same({ "one", "changed" }, state.displayed.right)
+    end)
 end)

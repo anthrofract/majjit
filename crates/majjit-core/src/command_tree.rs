@@ -186,10 +186,6 @@ impl CommandTree {
             .unwrap_or_else(|| self.children())
     }
 
-    pub fn prefix(&self) -> &[Key] {
-        &self.prefix
-    }
-
     /// Looks up `key` after the pending prefix. An unbound key returns `None` and keeps the
     /// prefix; a submenu (even one with an action) extends the prefix; a leaf clears it.
     pub fn press(&mut self, key: Key) -> Option<&'static CommandTreeNode> {
@@ -1089,7 +1085,7 @@ fn build_bindings() -> CommandTreeNode {
         );
         m.cmd(
             'm',
-            "From trunk fork point",
+            "Selection from trunk fork point",
             Command::View {
                 mode: ViewMode::FromTrunkToSelection,
             },

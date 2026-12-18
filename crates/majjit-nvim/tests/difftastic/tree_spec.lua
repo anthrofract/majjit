@@ -14,7 +14,7 @@ describe("tree.render", function()
     before_each(function()
         local plugin = require("majjit.difftastic")
         plugin.setup()
-        state = { files = {}, revset = "@", config = plugin.config }
+        state = { files = {}, target = "@", config = plugin.config }
         tree.open(state)
     end)
 
@@ -42,9 +42,13 @@ describe("tree.render", function()
         assert.are.equal(vim.fn.strdisplaywidth(line) + 1, vim.api.nvim_win_get_width(state.tree_win))
 
         state.files = {}
-        state.revset = "fork_point(trunk()|@)..@"
+        state.target = "fork_point(trunk()|@)..@"
         tree.render(state)
-        assert.are.equal(#("Revset  " .. state.revset) + 1, vim.api.nvim_win_get_width(state.tree_win))
+        assert.are.equal(#("Revset  " .. state.target) + 1, vim.api.nvim_win_get_width(state.tree_win))
+
+        state.target = { from = "abc", to = "@" }
+        tree.render(state)
+        assert.are.equal("Range  abc → @", vim.api.nvim_buf_get_lines(state.tree_buf, 1, 2, false)[1])
     end)
 
     it("keeps both sides of a file-to-directory replacement navigable", function()

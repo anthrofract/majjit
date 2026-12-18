@@ -232,4 +232,29 @@ describe("jj backend", function()
         assert.same({ "local x = 99", "local y = 3", "return x + y" }, live.right)
         assert.same({ { start = 10, ["end"] = 12 } }, live.added[0])
     end)
+
+    it("diffs arbitrary from/to ranges including sibling branches, reverse diffs, and local_trunk()", function()
+        local base = change({ "root()" }, "base", { ["a.txt"] = { "base" } })
+        jj("bookmark", "create", "main", "-r", base)
+        local left = change({ base }, "left", { ["a.txt"] = { "left" } })
+        local right = change({ base }, "right", { ["a.txt"] = { "right" } })
+
+        -- Sibling branches: left -> right (which is @)
+        local sibling = assert(diff({ from = left, to = right }))
+        assert.is_true(sibling.working_copy)
+        local file = await(sibling.files[1].load)
+        assert.same({ { "left" }, { "right" } }, { file.left, file.right })
+
+        -- Reverse diff: @ -> base
+        local reverse = assert(diff({ from = "@", to = base }))
+        assert.is_false(reverse.working_copy)
+        file = await(reverse.files[1].load)
+        assert.same({ { "right" }, { "base" } }, { file.left, file.right })
+
+        -- local_trunk() alias resolves local main bookmark
+        local from_trunk = assert(diff({ from = ("fork_point(local_trunk()|%s)"):format(right), to = right }))
+        assert.is_true(from_trunk.working_copy)
+        file = await(from_trunk.files[1].load)
+        assert.same({ { "base" }, { "right" } }, { file.left, file.right })
+    end)
 end)

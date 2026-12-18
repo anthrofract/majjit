@@ -62,7 +62,7 @@ function Loader:refresh()
         return
     end
     local s = self.state
-    self.list = self.backend.start_diff(s.revset, s.cwd, s.operation, function(result, err)
+    self.list = self.backend.start_diff(s.target, s.cwd, s.operation, function(result, err)
         self.list = nil
         if self.pending then
             self.pending = false
