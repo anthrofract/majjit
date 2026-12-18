@@ -8,6 +8,8 @@ Once you run the program you can press `?` to show the help info. Most of the co
 
 ## Neovim plugin
 
+https://github.com/user-attachments/assets/4d437cc5-60d5-449f-8191-60231602de6a
+
 Make sure `jj` is on Neovim's `PATH`.
 
 ### Neovim's built-in package manager
