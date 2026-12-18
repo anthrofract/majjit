@@ -325,12 +325,16 @@ impl UserData for View {
                     .map_err(Error::runtime)
             },
         );
-        methods.add_method_mut("poll", |lua, view, ()| {
+        methods.add_method_mut("poll", |lua, view, clear: Option<bool>| {
             let mut progress = None;
             let mut command = None;
+            let mut ready = false;
             while let Some(event) = view.worker.try_recv().map_err(Error::runtime)? {
                 match event {
-                    WorkerEvent::Ready => return view.sync(lua).map(Some),
+                    WorkerEvent::Ready => {
+                        ready = true;
+                        break;
+                    }
                     WorkerEvent::Progress { finished, running } => {
                         progress = Some((finished, running))
                     }
@@ -350,6 +354,15 @@ impl UserData for View {
                         break;
                     }
                 }
+            }
+            if clear == Some(true)
+                && let Some(session) = view.worker.session_mut()
+            {
+                session.clear();
+                ready = true;
+            }
+            if ready {
+                return view.sync(lua).map(Some);
             }
             let Some((finished, running)) = progress else {
                 return Ok(command);

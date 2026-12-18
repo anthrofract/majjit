@@ -97,16 +97,13 @@ local function draw_header(buf, repository, revset, ignore_immutable)
 end
 
 local function open(start, panel_factory, run, diff_factory)
-  local previous = api.nvim_get_current_buf()
-  if views[previous] then
+  if views[api.nvim_get_current_buf()] then
     return
   end
-  for buf in pairs(views) do
-    local existing = vim.fn.bufwinid(buf)
-    if existing ~= -1 then
-      api.nvim_set_current_win(existing)
-      return
-    end
+  local existing = vim.t.majjit_buf
+  if views[existing] then
+    api.nvim_set_current_buf(existing)
+    return
   end
 
   local cwd = vim.fn.getcwd()
@@ -276,13 +273,16 @@ local function open(start, panel_factory, run, diff_factory)
     end
   end
 
-  views[buf] = function()
+  local function poll(clear)
+    if not win then
+      return
+    end
     local ok, err = pcall(function()
       if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= buf then
         win = vim.fn.win_findbuf(buf)[1]
       end
-      apply(view:poll())
-      if views[buf] then
+      apply(view:poll(clear))
+      if win and views[buf] and api.nvim_win_get_buf(win) == buf then
         view:refresh(api.nvim_win_get_cursor(win)[1])
       end
     end)
@@ -293,6 +293,30 @@ local function open(start, panel_factory, run, diff_factory)
       vim.notify(tostring(err), vim.log.levels.ERROR)
     end
   end
+  vim.t.majjit_buf = buf
+  views[buf] = poll
+  api.nvim_create_autocmd("BufWinEnter", {
+    buffer = buf,
+    callback = function()
+      win = api.nvim_get_current_win()
+      vim.wo[win][0].number = false
+      vim.wo[win][0].relativenumber = false
+      vim.wo[win][0].cursorline = false
+      local last = api.nvim_buf_get_mark(buf, '"')
+      if last[1] >= first_node and api.nvim_win_get_cursor(win)[1] < first_node then
+        api.nvim_win_set_cursor(win, last)
+      end
+      highlight_node(win)
+      poll(true)
+    end,
+  })
+  api.nvim_create_autocmd("BufHidden", {
+    buffer = buf,
+    callback = function()
+      win, pending = nil, nil
+      panel(nil)
+    end,
+  })
   api.nvim_create_autocmd({ "CursorMoved", "WinEnter" }, {
     buffer = buf,
     callback = function()
@@ -306,7 +330,7 @@ local function open(start, panel_factory, run, diff_factory)
       view:recolor()
     end,
   })
-  api.nvim_create_autocmd("BufWipeout", {
+  api.nvim_create_autocmd("BufUnload", {
     buffer = buf,
     once = true,
     callback = function()
@@ -321,7 +345,7 @@ local function open(start, panel_factory, run, diff_factory)
       end
     end,
   })
-  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].modifiable = false
   vim.bo[buf].filetype = "majjit"
   for _, key in ipairs({ "l", "h", "H", "<Right>", "<Left>", "<S-Left>", "<Tab>", "@", "?", "I", "<BS>", "<Esc>" }) do
@@ -360,23 +384,30 @@ local function open(start, panel_factory, run, diff_factory)
     end, opts)
   end
   vim.keymap.set("n", "q", function()
-    if api.nvim_buf_is_valid(previous) then
+    local previous = vim.fn.bufnr("#")
+    if previous ~= -1 then
       api.nvim_set_current_buf(previous)
-    else
-      api.nvim_buf_delete(buf, { force = true })
     end
+    api.nvim_buf_delete(buf, { force = true })
   end, opts)
   local ok, err = pcall(api.nvim_set_current_buf, buf)
   if not ok then
     api.nvim_buf_delete(buf, { force = true })
     error(err)
   end
-  vim.wo[win][0].number = false
-  vim.wo[win][0].relativenumber = false
-  vim.wo[win][0].cursorline = false
 end
 
 local function init(start, panel_factory, run, diff_factory)
+  api.nvim_create_autocmd("TabClosedPre", {
+    callback = function()
+      local buf = vim.t.majjit_buf
+      vim.schedule(function()
+        if views[buf] then
+          api.nvim_buf_delete(buf, { force = true })
+        end
+      end)
+    end,
+  })
   return {
     open = function()
       open(start, panel_factory, run, diff_factory)
