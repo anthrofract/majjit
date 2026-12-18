@@ -328,7 +328,6 @@ local function open(start, panel_factory, run, diff_factory)
     map(key)
   end
   bindings()
-  vim.keymap.set("n", "<LeftRelease>", "<LeftRelease>0", opts)
   for _, key in ipairs({ "<RightMouse>", "<2-RightMouse>", "<3-RightMouse>", "<4-RightMouse>", "<2-LeftMouse>" }) do
     vim.keymap.set("n", key, function()
       local mouse = vim.fn.getmousepos()
@@ -342,7 +341,9 @@ local function open(start, panel_factory, run, diff_factory)
       return key == "<2-LeftMouse>" and "<Tab>" or "<LeftMouse><Tab>"
     end, { buffer = buf, expr = true, remap = true })
   end
-  for key, delta in pairs({ j = 1, k = -1, ["<Down>"] = 1, ["<Up>"] = -1 }) do
+  -- Let Neovim finish the click before moving the cursor
+  vim.keymap.set("n", "<LeftRelease>", "<LeftRelease><Plug>(MajjitNodeStart)", opts)
+  for key, delta in pairs({ j = 1, k = -1, ["<Down>"] = 1, ["<Up>"] = -1, ["<Plug>(MajjitNodeStart)"] = 0 }) do
     vim.keymap.set("n", key, function()
       begin_command()
       local row = view:node_range(cursor_row(win), delta * vim.v.count1)
