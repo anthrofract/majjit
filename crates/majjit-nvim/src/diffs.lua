@@ -2,8 +2,7 @@
 local preload_limit = 3
 
 return function(root)
-  local ok, difft = pcall(require, "difftastic-nvim")
-  local inline = ok and difft.inline
+  local inline = require("majjit.difftastic").inline
   local active = {}
   local queue, next_file = {}, 1
   local pump
@@ -36,9 +35,6 @@ return function(root)
   end
 
   local function preload(files)
-    if not inline then
-      return
-    end
     queue, next_file = files, 1
     local keep = {}
     for _, file in ipairs(files) do
@@ -57,9 +53,7 @@ return function(root)
 
   -- An explicit request joins a preload or bypasses the background queue
   local function load(file, reply)
-    if not inline then
-      reply(nil, "Inline diffs require difftastic.nvim with inline() support")
-    elseif file.hunks then
+    if file.hunks then
       reply(file.hunks)
     else
       file.reply = reply

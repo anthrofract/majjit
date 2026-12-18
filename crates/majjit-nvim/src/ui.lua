@@ -85,13 +85,7 @@ local function open_file(win, file)
 end
 
 local function open_diff(diff)
-  local ok, difft = pcall(require, "difftastic-nvim")
-  if not ok then
-    vim.notify("Majjit: viewing diffs requires difftastic.nvim", vim.log.levels.ERROR)
-    return
-  end
-
-  difft.open(diff.revset, { file = diff.path, line = diff.line, side = diff.side })
+  require("majjit.difftastic").open(diff.revset, { file = diff.path, line = diff.line, side = diff.side })
 end
 
 local function draw_header(buf, repository, revset, ignore_immutable)

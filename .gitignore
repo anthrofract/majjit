@@ -12,6 +12,9 @@
 !pkg.json
 !crates/
 !crates/**
+!lua/
+!lua/majjit/
+!lua/majjit/**
 !media/
 !media/**
 !plugin/

@@ -459,7 +459,7 @@ end)
 assert(api.nvim_get_current_line() == context)
 open()
 
-local difft = require("difftastic-nvim")
+local difft = require("majjit.difftastic")
 local orig_open, opened = difft.open, nil
 difft.open = function(revset, opts)
   opened = { revset = revset, opts = opts }

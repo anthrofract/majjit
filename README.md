@@ -10,14 +10,17 @@ Once you run the program you can press `?` to show the help info. Most of the co
 
 https://github.com/user-attachments/assets/4d437cc5-60d5-449f-8191-60231602de6a
 
-Make sure `jj` is on Neovim's `PATH`.
+Make sure `jj` and `difft` ([difftastic](https://github.com/Wilfred/difftastic)) are on Neovim's `PATH`.
 
 ### Neovim's built-in package manager
 
 On Linux or macOS, install Neovim 0.13+, Git and Rust 1.95+ with Cargo. Add this to your `init.lua`:
 
 ```lua
-vim.pack.add({ "https://github.com/anthrofract/majjit" })
+vim.pack.add({
+  "https://github.com/MunifTanjim/nui.nvim",
+  "https://github.com/anthrofract/majjit",
+})
 
 vim.keymap.set("n", "<leader>jj", function()
   require("majjit").open()
@@ -51,7 +54,7 @@ programs.nixvim = {
 `:Majjit` or `require("majjit").open()` opens the workspace at Neovim's current directory in the current window. `q` returns to the previous buffer. Leaving the last window displaying Majjit discards the session.
 
 - Move the cursor with normal Neovim motions. Commands act on the change or file under the cursor.
-- Press `Tab` to toggle changed files, `l` to enter a change, `h` to fold its parent from a file, and `o` to open a file. Historical files open read-only. Diff viewing isn't supported in the plugin.
+- Press `Tab` to toggle changed files and inline diffs, `Enter` to open the diff viewer, `l` to enter a change, `h` to fold its parent from a file, and `o` to open a file. Historical files open read-only. `:Difft [--inline|--split] [revset]` and `:DifftClose` also open and close the diff viewer directly.
 - Press `?` for help. The TUI command keys take precedence over normal mappings in this buffer. `Esc` dismisses the menu or command output. Use `Ctrl-f` and `Ctrl-b` to scroll the panel.
 - Prompts use `vim.ui.input` and `vim.ui.select`. Pickers only accept listed choices.
 - Interactive commands run in a temporary terminal split. If `jj` uses Neovim as its editor, this opens a nested instance.

@@ -2,15 +2,13 @@
   description = "Majjit: A TUI to manipulate the Jujutsu DAG";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    difftastic-nvim.url = "github:anthrofract/difftastic.nvim";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      difftastic-nvim,
     }:
     let
       systems = [
@@ -44,17 +42,17 @@
       mkMajjitNvim =
         pkgs:
         let
-          system = pkgs.stdenv.hostPlatform.system;
-          # Use the plugin's package set for Neovim 0.13 and its diff tools
-          testPkgs = difftastic-nvim.inputs.nixpkgs.legacyPackages.${system};
-          testEnv = testPkgs.symlinkJoin {
+          testEnv = pkgs.symlinkJoin {
             name = "majjit-nvim-test-env";
             paths = [
-              testPkgs.difftastic
-              testPkgs.jujutsu
-              testPkgs.neovim
-              (testPkgs.vimUtils.packDir {
-                majjit-test.start = [ difftastic-nvim.packages.${system}.default ];
+              pkgs.difftastic
+              pkgs.jujutsu
+              pkgs.neovim
+              (pkgs.vimUtils.packDir {
+                majjit-test.start = [
+                  pkgs.vimPlugins.nui-nvim
+                  pkgs.vimPlugins.plenary-nvim
+                ];
               })
             ];
           };
@@ -65,7 +63,10 @@
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           nativeInstallCheckInputs = [ testEnv ];
-          passthru = { inherit testEnv; };
+          passthru = {
+            inherit testEnv;
+            dependencies = [ pkgs.vimPlugins.nui-nvim ];
+          };
           cargoBuildFlags = [
             "-p"
             "majjit-nvim"
@@ -75,12 +76,16 @@
           postInstall = ''
             mkdir -p $out/lua $out/plugin
             mv $out/lib/libmajjit${pkgs.stdenv.hostPlatform.extensions.sharedLibrary} $out/lua/majjit.so
-            cp plugin/majjit.lua $out/plugin/majjit.lua
+            cp -r lua/majjit $out/lua/majjit
+            cp plugin/*.lua $out/plugin/
             rmdir $out/lib
           '';
           installCheckPhase = ''
             runHook preInstallCheck
             HOME=$TMPDIR nvim --clean -i NONE --headless --cmd "set rtp^=$out packpath^=${testEnv}" -l crates/majjit-nvim/tests/plugin.lua
+            for spec in crates/majjit-nvim/tests/difftastic/*_spec.lua; do
+              HOME=$TMPDIR nvim --clean -i NONE --headless --cmd "set rtp^=$out packpath^=${testEnv}" -l crates/majjit-nvim/tests/difftastic/minimal_init.lua "$spec"
+            done
             runHook postInstallCheck
           '';
         };
