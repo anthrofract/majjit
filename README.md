@@ -48,7 +48,7 @@ programs.nixvim = {
 
 ### Usage
 
-`require("majjit").open()` opens the workspace at Neovim's current directory in the current window. `q` returns to the previous buffer. Leaving the last window displaying Majjit discards the session.
+`:Majjit` or `require("majjit").open()` opens the workspace at Neovim's current directory in the current window. `q` returns to the previous buffer. Leaving the last window displaying Majjit discards the session.
 
 - Move the cursor with normal Neovim motions. Commands act on the change or file under the cursor.
 - Press `Tab` to toggle changed files, `l` to enter a change, `h` to fold its parent from a file, and `o` to open a file. Historical files open read-only. Diff viewing isn't supported in the plugin.

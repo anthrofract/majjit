@@ -73,8 +73,9 @@
           doCheck = false;
           doInstallCheck = true;
           postInstall = ''
-            mkdir -p $out/lua
+            mkdir -p $out/lua $out/plugin
             mv $out/lib/libmajjit${pkgs.stdenv.hostPlatform.extensions.sharedLibrary} $out/lua/majjit.so
+            cp plugin/majjit.lua $out/plugin/majjit.lua
             rmdir $out/lib
           '';
           installCheckPhase = ''
