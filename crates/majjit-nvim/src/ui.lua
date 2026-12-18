@@ -127,7 +127,7 @@ local function open(start, panel_factory, run, diff_factory)
     return
   end
   local view = start(root, cwd)
-  local buf = api.nvim_create_buf(false, true)
+  local buf = api.nvim_create_buf(true, true)
   local win = api.nvim_get_current_win()
   local panel, scroll, resize = panel_factory(draw, ns)
   local preload, load_diff = diff_factory(root)
@@ -201,7 +201,18 @@ local function open(start, panel_factory, run, diff_factory)
     if update.repository and not repository then
       local path = vim.fn.fnamemodify(update.repository, ":~")
       local name = "majjit://" .. path
-      if vim.fn.bufexists(name) == 0 then
+      local taken = false
+      for _, other in ipairs(api.nvim_list_bufs()) do
+        if api.nvim_buf_get_name(other) == name then
+          if views[other] or api.nvim_buf_is_loaded(other) then
+            taken = true
+          else
+            vim.cmd.bwipeout({ count = other, bang = true })
+          end
+          break
+        end
+      end
+      if not taken then
         api.nvim_buf_set_name(buf, name)
       end
       repository = vim.fn.strtrans(path)
@@ -416,7 +427,7 @@ local function init(start, panel_factory, run, diff_factory)
     callback = function()
       local buf = vim.t.majjit_buf
       vim.schedule(function()
-        if views[buf] then
+        if views[buf] and #vim.fn.win_findbuf(buf) == 0 then
           api.nvim_buf_delete(buf, { force = true })
         end
       end)
