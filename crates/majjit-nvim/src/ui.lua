@@ -49,17 +49,31 @@ end
 local function open_file(win, file)
   local buf
   if file.contents then
-    buf = api.nvim_create_buf(false, true)
-    vim.bo[buf].bufhidden = "wipe"
-    api.nvim_buf_set_name(buf, ("majjit://%s/%d/%s"):format(file.commit, buf, file.path))
-    local lines = vim.split(file.contents, "\n", { plain = true })
-    if lines[#lines] == "" then
-      table.remove(lines)
+    local name = ("majjit://%s/%s"):format(file.commit:sub(1, 8), file.path)
+    for _, existing in ipairs(api.nvim_list_bufs()) do
+      if api.nvim_buf_get_name(existing) == name then
+        if api.nvim_buf_is_loaded(existing) then
+          buf = existing
+          vim.bo[buf].buflisted = true
+        else
+          vim.cmd.bwipeout({ count = existing, bang = true })
+        end
+        break
+      end
     end
-    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.bo[buf].modifiable = false
-    vim.bo[buf].readonly = true
-    vim.bo[buf].filetype = vim.filetype.match({ filename = file.path, buf = buf }) or ""
+    if not buf then
+      buf = api.nvim_create_buf(true, true)
+      vim.bo[buf].bufhidden = ""
+      api.nvim_buf_set_name(buf, name)
+      local lines = vim.split(file.contents, "\n", { plain = true })
+      if lines[#lines] == "" then
+        table.remove(lines)
+      end
+      api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      vim.bo[buf].modifiable = false
+      vim.bo[buf].readonly = true
+      vim.bo[buf].filetype = vim.filetype.match({ filename = file.path, buf = buf }) or ""
+    end
   else
     buf = vim.fn.bufadd(file.path)
     vim.bo[buf].buflisted = true

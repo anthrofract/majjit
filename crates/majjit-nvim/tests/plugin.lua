@@ -237,9 +237,26 @@ key("ljo")
 wait(function()
   return api.nvim_get_current_buf() ~= log
 end)
+local revision = api.nvim_get_current_buf()
+local commit = jj("log", "-r", "@-", "--no-graph", "-T", "commit_id.short(8)")
+assert(api.nvim_buf_get_name(revision) == ("majjit://%s/a file"):format(commit))
+assert(vim.bo.buflisted and vim.bo.bufhidden == "")
 assert(api.nvim_get_current_line() == "old" and vim.bo.readonly and not vim.bo.modifiable)
 assert(open() == log and api.nvim_get_current_line():find(": old"))
-assert(panel() == "")
+assert(api.nvim_buf_is_loaded(revision) and panel() == "")
+key("ko")
+wait(function()
+  return api.nvim_get_current_buf() ~= log
+end)
+assert(api.nvim_get_current_buf() == revision and api.nvim_get_current_line() == "shared")
+vim.cmd.bdelete()
+assert(open() == log)
+key("jo")
+wait(function()
+  return api.nvim_get_current_buf() ~= log
+end)
+assert(api.nvim_get_current_line() == "old" and vim.bo.readonly and not vim.bo.modifiable)
+assert(open() == log)
 key("q")
 
 -- Drive the same asynchronous picker interface as a user-provided vim.ui implementation
