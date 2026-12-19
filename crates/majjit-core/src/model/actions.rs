@@ -13,7 +13,7 @@ use crate::{
     shell_out::{JjCommand, JjEffect, QueuedJjCommand},
 };
 use anyhow::Result;
-use std::path::Path;
+use std::{fs, path::Path};
 
 impl Session {
     /// Return `Ok(None)` from `open` if the frontend cancels opening the file
@@ -401,34 +401,39 @@ impl Session {
             return self.invalid_selection();
         };
 
-        let file = if commit.current_working_copy {
-            FileToOpen::WorkingCopy {
-                path: Path::new(&*self.global_args.repository).join(file_path),
-                line,
-            }
+        let working_copy_path = Path::new(&*self.global_args.repository).join(file_path);
+        let contents = if commit.current_working_copy {
+            None
         } else {
-            FileToOpen::Revision {
-                path: file_path.into(),
-                change_id: commit.change_id.clone(),
-                commit_id: commit.commit_id.clone(),
-                contents: JjCommand::jj_file_show(
-                    &commit.commit_id,
-                    file_path,
-                    self.global_args.clone(),
-                )
-                .run()?,
-                line,
-            }
+            let contents =
+                JjCommand::jj_file_show(&commit.commit_id, file_path, self.global_args.clone())
+                    .run()?;
+            (!matches_working_copy(&working_copy_path, &contents)).then_some(contents)
+        };
+        let (file, message) = match contents {
+            None => (
+                FileToOpen::WorkingCopy {
+                    path: working_copy_path,
+                    line,
+                },
+                format!("Opened {file_path}"),
+            ),
+            Some(contents) => (
+                FileToOpen::Revision {
+                    path: file_path.into(),
+                    change_id: commit.change_id.clone(),
+                    commit_id: commit.commit_id.clone(),
+                    contents,
+                    line,
+                },
+                format!("Opened {file_path} @ {} (read-only copy)", commit.change_id),
+            ),
         };
         if open(file)?.is_none() {
             self.clear();
             return self.cancelled();
         }
-        self.show_message(if commit.current_working_copy {
-            format!("Opened {file_path}")
-        } else {
-            format!("Opened {file_path} @ {} (read-only copy)", commit.change_id)
-        });
+        self.show_message(message);
         Ok(())
     }
 
@@ -1461,4 +1466,10 @@ fn rebase_dest_flag(destination_type: RebaseDestinationType) -> &'static str {
         RebaseDestinationType::InsertBefore => "--insert-before",
         RebaseDestinationType::Onto => "--onto",
     }
+}
+
+fn matches_working_copy(path: &Path, contents: &str) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == contents.len() as u64)
+        && fs::read(path).is_ok_and(|bytes| bytes == contents.as_bytes())
 }

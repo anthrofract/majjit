@@ -334,6 +334,60 @@ fn external_new_keeps_the_selected_revision_and_opens_historical_and_working_cop
 }
 
 #[test]
+fn opening_a_non_working_copy_file_opens_the_working_copy_when_unchanged_on_disk() -> Result<()> {
+    in_repo(|repo| {
+        let file = repo.join("notes.txt");
+        fs::write(&file, "same\n")?;
+        jj(repo, &["new"])?;
+        let mut worker = start(repo)?;
+        let s = ready(&mut worker)?;
+        let parent = s
+            .visible_nodes()
+            .find(|n| n.id.kind() == NodeKind::Commit && s.selected() != Some(&n.id))
+            .unwrap()
+            .id;
+        assert!(s.select(parent));
+        run(&mut worker, Command::MoveIn)?;
+
+        worker.submit(Request::Dispatch(Command::Open))?;
+        let WorkerEvent::OpenFile(FileToOpen::WorkingCopy { path, line }, reply) =
+            next_event(&mut worker)?
+        else {
+            bail!("Expected a working copy file");
+        };
+        assert_eq!(path, file);
+        assert_eq!(line, None);
+        reply.send(Ok(()))?;
+        assert!(matches!(
+            ready(&mut worker)?.info(),
+            Some(Info::Message(message)) if message == "Opened notes.txt"
+        ));
+
+        // Once the disk copy diverges (even before jj snapshots), fall back to a read-only revision
+        fs::write(&file, "edited on disk\n")?;
+        worker.submit(Request::Dispatch(Command::Open))?;
+        let WorkerEvent::OpenFile(
+            FileToOpen::Revision {
+                path,
+                contents,
+                line,
+                ..
+            },
+            reply,
+        ) = next_event(&mut worker)?
+        else {
+            bail!("Expected a historical file after disk edit");
+        };
+        assert_eq!(path, Path::new("notes.txt"));
+        assert_eq!(contents, "same\n");
+        assert_eq!(line, None);
+        reply.send(Ok(()))?;
+        ready(&mut worker)?;
+        Ok(())
+    })
+}
+
+#[test]
 fn file_view_from_outside_the_workspace_limits_the_diff_to_the_selected_path() -> Result<()> {
     in_repo(|repo| {
         fs::create_dir(repo.join("docs"))?;
