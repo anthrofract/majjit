@@ -4,17 +4,17 @@ local M = {}
 --- Opacity of changed text backgrounds
 M.bg_opacity = 0.15
 
+local function rgb(color)
+    if type(color) == "number" then return color, color, color end
+    return tonumber(color:sub(2, 3), 16), tonumber(color:sub(4, 5), 16), tonumber(color:sub(6, 7), 16)
+end
+
 --- Blend two colors with a given alpha.
 --- @param fg string|number Foreground hex color or grayscale level (0-255)
 --- @param bg string Background hex color
 --- @param alpha number Blend factor (0 = all bg, 1 = all fg)
 --- @return string Blended hex color
 local function blend(fg, bg, alpha)
-    local function rgb(color)
-        if type(color) == "number" then return color, color, color end
-        return tonumber(color:sub(2, 3), 16), tonumber(color:sub(4, 5), 16), tonumber(color:sub(6, 7), 16)
-    end
-
     local fg_r, fg_g, fg_b = rgb(fg)
     local bg_r, bg_g, bg_b = rgb(bg)
 
@@ -25,25 +25,28 @@ local function blend(fg, bg, alpha)
     return string.format("#%02x%02x%02x", r, g, b)
 end
 
---- Get the foreground color from a highlight group.
---- @param name string Highlight group name
---- @return string|nil Hex color or nil
-local function get_fg(name)
-    local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
-    if hl.fg then
-        return string.format("#%06x", hl.fg)
+--- Emphasize a line background color for changed token spans.
+--- @param bg string Hex color
+--- @return string Emphasized hex color
+local function emphasize(bg)
+    local r, g, b = rgb(bg)
+    local dark = vim.o.background == "dark"
+    local function step(c)
+        if dark then return math.min(255, math.floor(c * 1.35 + 8)) end
+        return math.max(0, math.floor(255 - (255 - c) * 1.6 - 14))
     end
-    return nil
+    return string.format("#%02x%02x%02x", step(r), step(g), step(b))
 end
 
---- Get the background color from Normal or fallback.
---- @return string Hex color
-local function get_normal_bg()
-    local hl = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
-    if hl.bg then
-        return string.format("#%06x", hl.bg)
-    end
-    return "#1a1b26" -- fallback dark background
+local function get_color(name, attr)
+    local color = vim.api.nvim_get_hl(0, { name = name, link = false })[attr]
+    return color and string.format("#%06x", color) or nil
+end
+
+local function token_bg(line_group, fg, normal_bg)
+    local bg = get_color(line_group, "bg")
+    if bg and bg ~= normal_bg then return emphasize(bg) end
+    return blend(fg, normal_bg, M.bg_opacity)
 end
 
 --- Linked highlight definitions (inherit from colorscheme)
@@ -70,21 +73,21 @@ local function apply_highlights(overrides)
     end
 
     -- Setup derived highlights
-    local normal_bg = get_normal_bg()
-    local normal_fg = get_fg("Normal") or "#c0caf5"
-    local comment_fg = get_fg("Comment") or "#565f89"
-    local added_fg = get_fg("Added") or "#9ece6a"
-    local removed_fg = get_fg("Removed") or "#f7768e"
-    local changed_fg = get_fg("Changed") or get_fg("Identifier") or "#7aa2f7"
+    local normal_bg = get_color("Normal", "bg") or "#1a1b26"
+    local normal_fg = get_color("Normal", "fg") or "#c0caf5"
+    local comment_fg = get_color("Comment", "fg") or "#565f89"
+    local added_fg = get_color("Added", "fg") or "#9ece6a"
+    local removed_fg = get_color("Removed", "fg") or "#f7768e"
+    local changed_fg = get_color("Changed", "fg") or get_color("Identifier", "fg") or "#7aa2f7"
 
-    local added_bg = blend(added_fg, normal_bg, M.bg_opacity)
-    local removed_bg = blend(removed_fg, normal_bg, M.bg_opacity)
+    local added_bg = token_bg("DifftAddedLine", added_fg, normal_bg)
+    local removed_bg = token_bg("DifftRemovedLine", removed_fg, normal_bg)
     local filler_fg = blend(vim.o.background == "dark" and 255 or 0, normal_bg, 0.075)
     local tree_cursor_bg = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false }).bg
     local tree_panel_bg = blend(normal_fg, normal_bg, 0.03)
 
     local derived = {
-        -- Background highlights (blended from fg colors)
+        -- Background highlights
         DifftAdded = { bg = added_bg },
         DifftRemoved = { bg = removed_bg },
         DifftTreeCurrent = { bg = blend(normal_fg, normal_bg, 0.10), bold = true },
