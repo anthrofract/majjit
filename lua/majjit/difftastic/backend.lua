@@ -14,21 +14,8 @@ local function start(done, work)
     end
 end
 
-local LOCAL_TRUNK =
-    [[revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())']]
-
 local function jj(view, args, env)
     local cmd = vim.list_extend({ "jj", "--ignore-working-copy", "--at-op", view.operation, "--color=never" }, args)
-    -- Keep all --config flags after the subcommand (clap replaces pre-subcommand values)
-    local at = #cmd + 1
-    for i, arg in ipairs(cmd) do
-        if arg == "--" then
-            at = i
-            break
-        end
-    end
-    table.insert(cmd, at, LOCAL_TRUNK)
-    table.insert(cmd, at, "--config")
     local result = async.await(3, vim.system, cmd, { cwd = view.cwd, env = env })
     if result.signal ~= 0 then error("jj terminated by signal " .. result.signal, 0) end
     if result.code ~= 0 then error(vim.trim(result.stderr), 0) end

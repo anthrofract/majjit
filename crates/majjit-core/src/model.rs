@@ -243,7 +243,7 @@ impl Session {
                 let to = self.get_selected_change_id()?.to_owned();
                 Some(ViewTarget {
                     target: DiffTarget::Range {
-                        from: format!("fork_point(local_trunk()|{to})"),
+                        from: format!("fork_point(trunk()|{to})"),
                         to,
                     },
                     file: self.get_selected_file_path().map(str::to_owned),

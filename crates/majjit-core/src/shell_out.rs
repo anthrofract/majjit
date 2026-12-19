@@ -49,7 +49,6 @@ fn decode_utf8(bytes: Vec<u8>) -> String {
 }
 
 const DEFAULT_CONFIGS: &[&str] = &[
-    r#"revset-aliases."local_trunk()"='coalesce(bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), trunk())'"#,
     "template-aliases.\"format_short_change_id(id)\"=format_short_id(id)",
     "template-aliases.\"format_short_id(id)\"=id.shortest(8)",
     r#"template-aliases."format_short_signature(signature)"="coalesce(signature.email(), email_placeholder)""#,

@@ -233,9 +233,8 @@ describe("jj backend", function()
         assert.same({ { start = 10, ["end"] = 12 } }, live.added[0])
     end)
 
-    it("diffs arbitrary from/to ranges including sibling branches, reverse diffs, and local_trunk()", function()
+    it("diffs arbitrary from/to ranges including sibling branches, reverse diffs, and revset expressions", function()
         local base = change({ "root()" }, "base", { ["a.txt"] = { "base" } })
-        jj("bookmark", "create", "main", "-r", base)
         local left = change({ base }, "left", { ["a.txt"] = { "left" } })
         local right = change({ base }, "right", { ["a.txt"] = { "right" } })
 
@@ -251,10 +250,10 @@ describe("jj backend", function()
         file = await(reverse.files[1].load)
         assert.same({ { "right" }, { "base" } }, { file.left, file.right })
 
-        -- local_trunk() alias resolves local main bookmark
-        local from_trunk = assert(diff({ from = ("fork_point(local_trunk()|%s)"):format(right), to = right }))
-        assert.is_true(from_trunk.working_copy)
-        file = await(from_trunk.files[1].load)
+        -- Revset expression in from
+        local from_fork = assert(diff({ from = ("fork_point(%s|%s)"):format(left, right), to = right }))
+        assert.is_true(from_fork.working_copy)
+        file = await(from_fork.files[1].load)
         assert.same({ { "base" }, { "right" } }, { file.left, file.right })
     end)
 end)

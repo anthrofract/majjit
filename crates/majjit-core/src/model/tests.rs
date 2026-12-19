@@ -197,7 +197,7 @@ fn view_from_trunk_to_selection_uses_fork_point() -> Result<()> {
     )?;
     assert_eq!(
         queued_command(&session),
-        "diff --from fork_point(local_trunk()|qpzmwktr) --to qpzmwktr"
+        "diff --from fork_point(trunk()|qpzmwktr) --to qpzmwktr"
     );
     Ok(())
 }

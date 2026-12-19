@@ -504,7 +504,7 @@ difft.open = function(target, opts)
 end
 local change = jj("log", "-r", "@", "--no-graph", "-T", "change_id.short(8)")
 local base_change = jj("log", "-r", "@-", "--no-graph", "-T", "change_id.short(8)")
-local branch = { from = ("fork_point(local_trunk()|%s)"):format(change), to = change }
+local branch = { from = ("fork_point(trunk()|%s)"):format(change), to = change }
 key("v")
 local view_menu = panel()
 assert(view_menu:find("v Selection", 1, true))

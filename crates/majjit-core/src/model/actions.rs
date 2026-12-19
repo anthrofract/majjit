@@ -358,7 +358,7 @@ impl Session {
             }
             SetRevsetMode::All => "all()".into(),
             SetRevsetMode::Mutable => "mutable()".into(),
-            SetRevsetMode::Stack => "local_trunk() | (local_trunk()..@)::".into(),
+            SetRevsetMode::Stack => "trunk() | (trunk()..@)::".into(),
             SetRevsetMode::Conflicts => "conflicts()".into(),
             SetRevsetMode::WorkingCopyAncestry => "::@".into(),
             SetRevsetMode::Mine => "mine()".into(),
@@ -915,9 +915,7 @@ impl Session {
                 };
                 JjCommand::jj_new(change_id, &[], self.global_args.clone())
             }
-            NewMode::AfterTrunk => {
-                JjCommand::jj_new("local_trunk()", &[], self.global_args.clone())
-            }
+            NewMode::AfterTrunk => JjCommand::jj_new("trunk()", &[], self.global_args.clone()),
             NewMode::Before => {
                 let Some(change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
@@ -940,7 +938,7 @@ impl Session {
 
     fn jj_new_after_trunk_sync(&mut self) -> Result<()> {
         let fetch_cmd = JjCommand::jj_git_fetch(None, None, self.global_args.clone());
-        let new_cmd = JjCommand::jj_new("local_trunk()", &[], self.global_args.clone());
+        let new_cmd = JjCommand::jj_new("trunk()", &[], self.global_args.clone());
         self.queue_jj_commands(vec![fetch_cmd.into(), new_cmd.into()])
     }
 
@@ -1034,7 +1032,7 @@ impl Session {
                 };
                 dest_change_id
             }
-            RebaseDestination::Trunk => "local_trunk()",
+            RebaseDestination::Trunk => "trunk()",
             RebaseDestination::Current => "@",
         };
 
@@ -1091,7 +1089,7 @@ impl Session {
             "--branch",
             source_change_id,
             "--onto",
-            "local_trunk()",
+            "trunk()",
             self.global_args.clone(),
         );
         self.queue_jj_command(cmd)
@@ -1106,7 +1104,7 @@ impl Session {
             "--branch",
             source_change_id,
             "--onto",
-            "local_trunk()",
+            "trunk()",
             self.global_args.clone(),
         );
         self.queue_jj_commands(vec![fetch_cmd.into(), rebase_cmd.into()])
