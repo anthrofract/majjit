@@ -35,6 +35,20 @@ local function panel()
   return ""
 end
 
+local function panel_spinner()
+  local _, win = panel()
+  if not win then
+    return nil
+  end
+  local buf = api.nvim_win_get_buf(win)
+  for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+    if mark[4].virt_text then
+      return mark[2], mark[4]
+    end
+  end
+  return nil
+end
+
 local function wait(condition)
   assert(vim.wait(5000, condition, 10), "Timed out:\n" .. contents() .. "\n" .. panel())
 end
@@ -190,7 +204,7 @@ majjit.open()
 assert(panel() == "")
 key("t")
 wait(function()
-  return panel():find("Working copy changes")
+  return panel():find("Working copy changes") and not panel_spinner()
 end)
 api.nvim_set_current_buf(return_to)
 majjit.open()
@@ -329,7 +343,7 @@ assert(jj("bookmark", "list"):find("renamed"))
 
 key("t")
 wait(function()
-  return panel():find("Working copy changes")
+  return panel():find("Working copy changes") and not panel_spinner()
 end)
 vim.env.JJ_EDITOR = "false"
 key("dD")

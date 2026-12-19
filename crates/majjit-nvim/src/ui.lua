@@ -229,10 +229,7 @@ local function open(start, panel_factory, run, diff_factory)
       highlight_node(win)
     end
     bindings()
-    -- A noninteractive command can arrive after its progress panel is already visible
-    if update.panel or not update.command or update.command.interactive then
-      panel(update.panel, win)
-    end
+    panel(update.panel, win)
     if update.inline then
       load_diff(update.inline, update.reply)
     elseif update.diff then
@@ -243,32 +240,13 @@ local function open(start, panel_factory, run, diff_factory)
         update.reply(ok, err)
       end
     elseif update.command then
-      local cmd = update.command
       local function done(success, output)
         cleanup = nil
         if views[buf] then
           update.reply(success, output)
         end
       end
-      if cmd.interactive then
-        cleanup = run(cmd, done, win)
-      else
-        local ok, job = pcall(
-          vim.system,
-          cmd.argv,
-          { cwd = cmd.cwd, env = cmd.env, text = true },
-          vim.schedule_wrap(function(result)
-            done(result.code == 0, result.stdout .. result.stderr)
-          end)
-        )
-        if ok then
-          cleanup = function()
-            job:kill(15)
-          end
-        else
-          done(false, tostring(job))
-        end
-      end
+      cleanup = run(update.command, done, win)
     end
     local prompt = update.prompt
     if prompt then

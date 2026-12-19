@@ -338,7 +338,6 @@ impl UserData for View {
         );
         methods.add_method_mut("poll", |lua, view, clear: Option<bool>| {
             let mut progress = None;
-            let mut command = None;
             let mut ready = false;
             while let Some(event) = view.worker.try_recv().map_err(Error::runtime)? {
                 match event {
@@ -346,9 +345,11 @@ impl UserData for View {
                         ready = true;
                         break;
                     }
-                    WorkerEvent::Progress { finished, running } => {
-                        progress = Some((finished, running))
-                    }
+                    WorkerEvent::Progress {
+                        finished,
+                        running,
+                        output,
+                    } => progress = Some((finished, running, output)),
                     WorkerEvent::LoadDiff(file, reply) => {
                         let data = effects::diff_file(lua, &mut view.diffs, &file)?;
                         return effects::load_diff(lua, data, reply).map(Some);
@@ -357,12 +358,7 @@ impl UserData for View {
                         return effects::file(lua, file, reply).map(Some);
                     }
                     WorkerEvent::RunJj(effect, reply) => {
-                        let update = effects::command(lua, &effect, reply)?;
-                        if matches!(effect.as_ref(), majjit_core::JjEffect::Interactive(_)) {
-                            return Ok(Some(update));
-                        }
-                        command = Some(update);
-                        break;
+                        return effects::command(lua, &effect, reply).map(Some);
                     }
                 }
             }
@@ -375,16 +371,13 @@ impl UserData for View {
             if ready {
                 return view.sync(lua).map(Some);
             }
-            let Some((finished, running)) = progress else {
-                return Ok(command);
+            let Some((finished, running, output)) = progress else {
+                return Ok(None);
             };
-            let update = match command {
-                Some(update) => update,
-                None => lua.create_table()?,
-            };
+            let update = lua.create_table()?;
             let panel = view
                 .highlights
-                .text(lua, render::progress(&finished, &running))?;
+                .text(lua, render::progress(&finished, &running, &output))?;
             panel.set("running", true)?;
             update.set("panel", panel)?;
             Ok(Some(update))
@@ -409,8 +402,9 @@ fn majjit() -> Result<()> {
         };
         let operations =
             OperationMonitor::start_with_wake(&root, wake.clone()).map_err(Error::runtime)?;
-        let worker = Worker::start_with_wake(root, cwd.into(), DEFAULT_REVSET.into(), true, wake)
-            .map_err(Error::runtime)?;
+        let worker =
+            Worker::start_with_wake(root, cwd.into(), DEFAULT_REVSET.into(), true, true, wake)
+                .map_err(Error::runtime)?;
         Ok(View {
             worker,
             operations,

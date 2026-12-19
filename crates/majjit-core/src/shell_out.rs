@@ -5,9 +5,11 @@ use std::{
     borrow::Cow,
     env,
     ffi::OsStr,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
     sync::{Arc, LazyLock},
+    thread,
 };
 
 // Capture SGR separately so errors can retain colors without terminal controls
@@ -275,19 +277,64 @@ impl JjCommandSpec {
         command.args(self.args(configs));
         command
     }
+
+    fn run_streaming(
+        &self,
+        configs: &[&str],
+        on_output: impl FnMut(&str) -> Result<()>,
+    ) -> Result<String, JjCommandError> {
+        let mut child = self
+            .command(configs)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(JjCommandError::new_other)?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let streams = match self.return_output {
+            ReturnOutput::Stderr => {
+                stream_pipes(stderr, stdout, &mut child, on_output).map(|(err, out)| (out, err))
+            }
+            ReturnOutput::Stdout | ReturnOutput::Combined => {
+                stream_pipes(stdout, stderr, &mut child, on_output)
+            }
+        };
+        let (stdout, stderr) = match streams {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        let status = child.wait().map_err(JjCommandError::new_other)?;
+        self.output(CommandResult {
+            success: status.success(),
+            stdout,
+            stderr,
+        })
+    }
 }
 
 impl QueuedJjCommand {
     pub(crate) fn run(
         &self,
+        capture_views: bool,
         run_effect: impl FnOnce(Arc<JjEffect>) -> Result<Option<CommandResult>>,
+        on_output: impl FnMut(&str) -> Result<()>,
     ) -> Result<Option<String>, JjCommandError> {
         match self {
-            Self::Frontend(effect) => run_effect(effect.clone())
-                .map_err(JjCommandError::new_other)?
-                .map(|result| effect.spec().output(result))
-                .transpose(),
-            Self::NonInteractive(command) => command.run().map(Some),
+            Self::Frontend(effect) => match effect.as_ref() {
+                JjEffect::View(spec) if capture_views => spec
+                    .run_streaming(&["ui.paginate=never", "ui.diff-editor=:builtin"], on_output)
+                    .map(Some),
+                _ => run_effect(effect.clone())
+                    .map_err(JjCommandError::new_other)?
+                    .map(|result| effect.spec().output(result))
+                    .transpose(),
+            },
+            Self::NonInteractive(command) => command.0.run_streaming(&[], on_output).map(Some),
         }
     }
 
@@ -329,7 +376,8 @@ impl JjEffect {
     pub(crate) fn jj_diff_file(change_id: &str, file: &str, global_args: GlobalArgs) -> Self {
         let args = ["diff", "--revisions", change_id];
         Self::View(
-            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Stderr).file(Some(file)),
+            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Combined)
+                .file(Some(file)),
         )
     }
 
@@ -341,7 +389,7 @@ impl JjEffect {
     ) -> Self {
         let args = ["diff", "--from", from, "--to", to];
         Self::View(
-            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Stderr).file(file),
+            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Combined).file(file),
         )
     }
 
@@ -355,7 +403,7 @@ impl JjEffect {
         Self::View(JjCommandSpec::new_skip_sync(
             &args,
             global_args,
-            ReturnOutput::Stderr,
+            ReturnOutput::Combined,
         ))
     }
 
@@ -364,7 +412,7 @@ impl JjEffect {
         Self::View(JjCommandSpec::new_skip_sync(
             &args,
             global_args,
-            ReturnOutput::Stderr,
+            ReturnOutput::Combined,
         ))
     }
 
@@ -442,7 +490,7 @@ impl JjEffect {
         Self::View(JjCommandSpec::new_skip_sync(
             &args,
             global_args,
-            ReturnOutput::Stderr,
+            ReturnOutput::Combined,
         ))
     }
 
@@ -454,7 +502,7 @@ impl JjEffect {
     ) -> Self {
         let args = ["interdiff", "--from", from, "--to", to];
         Self::View(
-            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Stderr)
+            JjCommandSpec::new_skip_sync(&args, global_args, ReturnOutput::Combined)
                 .file(maybe_file_path),
         )
     }
@@ -1093,4 +1141,51 @@ fn combine_output(stdout: String, stderr: String) -> String {
         (true, false) => stderr,
         (false, false) => format!("{stdout}\n{stderr}"),
     }
+}
+
+fn stream_pipes(
+    streamed: impl Read,
+    drained: impl Read + Send,
+    child: &mut Child,
+    on_output: impl FnMut(&str) -> Result<()>,
+) -> Result<(String, String), JjCommandError> {
+    thread::scope(|scope| {
+        let background = scope.spawn(|| read_all(drained));
+        let foreground = read_lines(streamed, on_output);
+        if foreground.is_err() {
+            let _ = child.kill();
+        }
+        let background = background.join().expect("reader thread panicked");
+        Ok((foreground?, background?))
+    })
+}
+
+fn read_all(mut reader: impl Read) -> Result<String, JjCommandError> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(JjCommandError::new_other)?;
+    Ok(decode_utf8(bytes))
+}
+
+fn read_lines(
+    reader: impl Read,
+    mut on_output: impl FnMut(&str) -> Result<()>,
+) -> Result<String, JjCommandError> {
+    let mut reader = BufReader::new(reader);
+    let mut text = String::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(JjCommandError::new_other)?
+            == 0
+        {
+            break;
+        }
+        text.push_str(&String::from_utf8_lossy(&line));
+        on_output(&text).map_err(JjCommandError::new_other)?;
+    }
+    Ok(text)
 }

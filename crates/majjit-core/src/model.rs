@@ -560,10 +560,11 @@ impl Session {
             .push_front(JjCommand::jj_workspace_update_stale(self.global_args.clone()).into());
     }
 
-    /// Drain the queue, reporting progress before each command and retry
+    /// Drain the queue, reporting progress before each command, on retries, and as output streams
     pub(crate) fn process_jj_command_queue(
         &mut self,
-        mut progress: impl FnMut(&[Arc<CommandOutput>], &[String]) -> Result<()>,
+        capture_views: bool,
+        mut progress: impl FnMut(&[Arc<CommandOutput>], &[String], &str) -> Result<()>,
         mut run_effect: impl FnMut(Arc<JjEffect>) -> Result<Option<CommandResult>>,
     ) -> Result<()> {
         if self.queued_jj_commands.is_empty() {
@@ -571,14 +572,16 @@ impl Session {
         }
         let mut retried_stale = false;
         while let Some(cmd) = self.queued_jj_commands.pop_front() {
-            progress(&self.command_output, cmd.args())?;
+            progress(&self.command_output, cmd.args(), "")?;
             let record = |output| {
                 Arc::new(CommandOutput::Command {
                     args: cmd.args().to_vec(),
                     output,
                 })
             };
-            match cmd.run(&mut run_effect) {
+            match cmd.run(capture_views, &mut run_effect, |output| {
+                progress(&self.command_output, cmd.args(), output)
+            }) {
                 Ok(None) => {
                     self.clear();
                     return self.cancelled();

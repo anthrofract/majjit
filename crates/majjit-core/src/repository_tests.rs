@@ -65,7 +65,8 @@ fn dispatch(session: &mut Session, command: Command) -> Result<()> {
 
 fn drain(session: &mut Session) -> Result<()> {
     session.process_jj_command_queue(
-        |_, _| Ok(()),
+        false,
+        |_, _, _| Ok(()),
         |effect| bail!("Unexpected frontend effect: {effect:?}"),
     )
 }
@@ -109,7 +110,11 @@ fn pending_view(worker: &mut Worker) -> Result<(Arc<JjEffect>, Reply<CommandResu
     worker.submit(Request::Dispatch(view))?;
     assert!(matches!(
         next_event(worker)?,
-        WorkerEvent::Progress { finished, running } if finished.is_empty() && running[0] == "show"
+        WorkerEvent::Progress {
+            finished,
+            running,
+            output,
+        } if finished.is_empty() && running[0] == "show" && output.is_empty()
     ));
     let WorkerEvent::RunJj(effect, reply) = next_event(worker)? else {
         bail!("Expected a jj effect");
@@ -414,7 +419,8 @@ fn file_view_from_outside_the_workspace_limits_the_diff_to_the_selected_path() -
         )?;
         let mut diff = String::new();
         s.process_jj_command_queue(
-            |_, _| Ok(()),
+            false,
+            |_, _, _| Ok(()),
             |effect| {
                 let JjEffect::View(spec) = effect.as_ref() else {
                     bail!("Expected a diff view")
@@ -661,24 +667,33 @@ fn stale_workspace_is_updated_before_retrying_the_original_command() -> Result<(
             "queued edit".into(),
         ))))?;
 
-        let WorkerEvent::Progress {
-            running: describe, ..
-        } = next_event(&mut worker)?
-        else {
-            bail!("Expected the original command");
+        let mut commands = Vec::new();
+        let mut streamed_output = false;
+        let s = loop {
+            match next_event(&mut worker)? {
+                WorkerEvent::Ready => break worker.session_mut().unwrap(),
+                WorkerEvent::Progress {
+                    finished,
+                    running,
+                    output,
+                } => {
+                    if !output.is_empty() {
+                        streamed_output = true;
+                    } else {
+                        commands.push((finished.len(), running));
+                    }
+                }
+                _ => bail!("Unexpected worker event"),
+            }
         };
-        assert_eq!(describe[0], "describe");
-        assert!(matches!(
-            next_event(&mut worker)?,
-            WorkerEvent::Progress { finished, running }
-            if running == ["workspace", "update-stale"] && matches!(finished[0].as_ref(), CommandOutput::Command { .. })
-        ));
-        assert!(matches!(
-            next_event(&mut worker)?,
-            WorkerEvent::Progress { finished, running }
-            if running == describe && matches!(finished[1].as_ref(), CommandOutput::Command { args, .. } if args == &["workspace", "update-stale"])
-        ));
-        let s = ready(&mut worker)?;
+        assert!(streamed_output);
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].0, 0);
+        assert_eq!(commands[0].1[0], "describe");
+        assert_eq!(commands[1].0, 1);
+        assert_eq!(commands[1].1, ["workspace", "update-stale"]);
+        assert_eq!(commands[2].0, 2);
+        assert_eq!(commands[2].1, commands[0].1);
         assert!(matches!(s.info(), Some(Info::Commands(finished)) if finished.len() == 3));
         assert_eq!(fs::read_to_string(other.join("new-file"))?, "from parent\n");
         assert_eq!(
@@ -695,6 +710,38 @@ fn stale_workspace_is_updated_before_retrying_the_original_command() -> Result<(
             )?,
             "queued edit"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn capture_views_streams_view_commands_without_frontend_effects() -> Result<()> {
+    in_repo(|repo| {
+        let mut worker = Worker::start_with_wake(
+            repo.to_str().unwrap().into(),
+            repo.parent().unwrap().to_path_buf(),
+            "::@".into(),
+            false,
+            true,
+            || {},
+        )?;
+        ready(&mut worker)?;
+        worker.submit(Request::Dispatch(Command::Status))?;
+        let mut streamed = String::new();
+        let s = loop {
+            match next_event(&mut worker)? {
+                WorkerEvent::Ready => break worker.session_mut().unwrap(),
+                WorkerEvent::Progress {
+                    running, output, ..
+                } => {
+                    assert_eq!(running, ["status"]);
+                    streamed = output;
+                }
+                _ => bail!("Unexpected worker event"),
+            }
+        };
+        assert!(streamed.contains("The working copy has no changes."));
+        assert!(matches!(s.info(), Some(Info::Commands(finished)) if finished.len() == 1));
         Ok(())
     })
 }

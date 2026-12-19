@@ -80,9 +80,14 @@ impl Tui {
         }
     }
 
-    pub fn show_progress(&mut self, finished: &[Arc<CommandOutput>], running: &[String]) {
+    pub fn show_progress(
+        &mut self,
+        finished: &[Arc<CommandOutput>],
+        running: &[String],
+        output: &str,
+    ) {
         self.running = true;
-        self.info = Some(text::text(render::progress(finished, running)));
+        self.info = Some(text::text(render::progress(finished, running, output)));
         self.menu = None;
     }
 }

@@ -24,10 +24,11 @@ pub enum WorkerEvent {
     /// Initialization or the entire previous request has finished. The session
     /// is available through [`Worker::session`] until the next submission.
     Ready,
-    /// Feedback before each command, including retries. No response is needed.
+    /// Feedback before each command (including retries) and as its output streams. No response is needed.
     Progress {
         finished: Vec<Arc<CommandOutput>>,
         running: Vec<String>,
+        output: String,
     },
     OpenFile(FileToOpen, Reply<()>),
     RunJj(Arc<JjEffect>, Reply<CommandResult>),
@@ -70,18 +71,20 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(repository: String, caller_cwd: PathBuf, revset: String) -> Result<Self> {
-        Self::start_with_wake(repository, caller_cwd, revset, false, || {})
+        Self::start_with_wake(repository, caller_cwd, revset, false, false, || {})
     }
 
-    /// With `frontend_diffs`, file diffs come from [`WorkerEvent::LoadDiff`] instead of `jj diff`
+    /// With `frontend_diffs`, file diffs come from [`WorkerEvent::LoadDiff`] instead of `jj diff`.
+    /// With `capture_views`, view commands stream output directly instead of emitting [`WorkerEvent::RunJj`].
     pub fn start_with_wake(
         repository: String,
         caller_cwd: PathBuf,
         revset: String,
         frontend_diffs: bool,
+        capture_views: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::spawn(wake, frontend_diffs, move |diff_loader| {
+        Self::spawn(wake, frontend_diffs, capture_views, move |diff_loader| {
             Session::new(&repository, caller_cwd, revset, diff_loader)
         })
     }
@@ -89,6 +92,7 @@ impl Worker {
     fn spawn(
         wake: impl Fn() + Send + Sync + 'static,
         frontend_diffs: bool,
+        capture_views: bool,
         init: impl FnOnce(DiffLoader) -> Result<Session> + Send + 'static,
     ) -> Result<Self> {
         let (requests, jobs) = unbounded();
@@ -99,6 +103,7 @@ impl Worker {
             events: events_tx,
             frontend: Arc::downgrade(&requests),
             wake: Arc::new(wake),
+            capture_views,
         });
         let diff_loader: DiffLoader = if frontend_diffs {
             // Sessions hold only a weak reference since queued jobs own sessions
@@ -174,7 +179,7 @@ impl Worker {
 
 #[cfg(feature = "test-fixtures")]
 pub fn fixture() -> Result<Worker> {
-    Worker::spawn(|| {}, false, |_| crate::model::fixture())
+    Worker::spawn(|| {}, false, false, |_| crate::model::fixture())
 }
 
 struct WorkerThread {
@@ -182,6 +187,7 @@ struct WorkerThread {
     events: Sender<Message>,
     frontend: Weak<Sender<Job>>,
     wake: Wake,
+    capture_views: bool,
 }
 
 impl WorkerThread {
@@ -220,10 +226,12 @@ impl WorkerThread {
 
     fn drain_queue(&self, session: &mut Session) -> Result<()> {
         session.process_jj_command_queue(
-            |finished, running| {
+            self.capture_views,
+            |finished, running, output| {
                 self.send(WorkerEvent::Progress {
                     finished: finished.to_vec(),
                     running: running.to_vec(),
+                    output: output.to_owned(),
                 })
             },
             |effect| self.ask(|reply| WorkerEvent::RunJj(effect, reply)),
@@ -273,6 +281,7 @@ mod tests {
         let worker = Worker::spawn(
             || {},
             false,
+            false,
             move |_| {
                 started.send(())?;
                 blocked.recv()?;
@@ -301,6 +310,7 @@ mod tests {
                 wakes_clone.fetch_add(1, Ordering::SeqCst);
                 let _ = tx.try_send(());
             },
+            false,
             false,
             |_| crate::model::fixture(),
         )?;

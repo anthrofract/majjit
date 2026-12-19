@@ -49,7 +49,7 @@ impl Terminal {
         mut tui: Option<&mut Tui>,
     ) -> Result<&'a mut Session> {
         loop {
-            let event = worker.wait_timeout(Duration::from_millis(80))?;
+            let mut event = worker.wait_timeout(Duration::from_millis(80))?;
             // Discard input pressed while the worker is busy, but redraw on resize
             let mut redraw = false;
             while event::poll(Duration::ZERO)? {
@@ -57,28 +57,36 @@ impl Terminal {
                     redraw = true;
                 }
             }
-            match event {
-                Some(WorkerEvent::Ready) => {
-                    return Ok(worker.session_mut().expect("ready worker has a session"));
-                }
-                Some(WorkerEvent::Progress { finished, running }) => {
-                    if let Some(tui) = &mut tui {
-                        tui.show_progress(&finished, &running);
+            while let Some(current) = event {
+                match current {
+                    WorkerEvent::Ready => {
+                        return Ok(worker.session_mut().expect("ready worker has a session"));
+                    }
+                    WorkerEvent::Progress {
+                        finished,
+                        running,
+                        output,
+                    } => {
+                        if let Some(tui) = &mut tui {
+                            tui.show_progress(&finished, &running, &output);
+                            redraw = true;
+                        }
+                        event = worker.try_recv()?;
+                        continue;
+                    }
+                    WorkerEvent::OpenFile(file, reply) => {
+                        reply.send(self.with_suspended(|| Self::open_file(file))?)?;
                         redraw = true;
                     }
+                    WorkerEvent::RunJj(effect, reply) => {
+                        reply.send(self.with_suspended(|| Self::run_jj(&effect))?)?;
+                        redraw = true;
+                    }
+                    WorkerEvent::LoadDiff(..) => {
+                        unreachable!("the terminal worker loads diffs with jj")
+                    }
                 }
-                Some(WorkerEvent::OpenFile(file, reply)) => {
-                    reply.send(self.with_suspended(|| Self::open_file(file))?)?;
-                    redraw = true;
-                }
-                Some(WorkerEvent::RunJj(effect, reply)) => {
-                    reply.send(self.with_suspended(|| Self::run_jj(&effect))?)?;
-                    redraw = true;
-                }
-                Some(WorkerEvent::LoadDiff(..)) => {
-                    unreachable!("the terminal worker loads diffs with jj")
-                }
-                None => {}
+                break;
             }
             if let Some(tui) = &mut tui
                 && (tui.running || redraw)

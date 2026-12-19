@@ -116,7 +116,8 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
     let description = "\x1b[1mUpdated description\x1b[0m\n";
     let status = "Workspace is clean\n";
     model.process_jj_command_queue(
-        |finished, args| {
+        false,
+        |finished, args, _| {
             if let Some(first) = finished.first() {
                 assert!(matches!(first.as_ref(),
                     CommandOutput::Command { output, .. } if output == description));
@@ -243,7 +244,8 @@ fn cancelling_an_effect_skips_the_rest_of_the_queue() -> Result<()> {
         JjEffect::jj_status(model.global_args.clone()).into(),
     ])?;
     model.process_jj_command_queue(
-        |_, args| {
+        false,
+        |_, args, _| {
             assert_eq!(args, ["describe", "qpzmwktr"]);
             Ok(())
         },
@@ -262,7 +264,8 @@ fn a_failed_command_drops_the_rest_of_the_queue_and_shows_its_error() -> Result<
         JjEffect::jj_status(model.global_args.clone()).into(),
     ])?;
     model.process_jj_command_queue(
-        |_, _| Ok(()),
+        false,
+        |_, _, _| Ok(()),
         |_| {
             Ok(Some(CommandResult {
                 success: false,

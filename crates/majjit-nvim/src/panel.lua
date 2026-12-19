@@ -50,7 +50,8 @@ end
 return function(draw, ns)
   local win, anchor, groups
   local width, room
-  local timer
+  local timer, spinner
+  local frame = 1
 
   local function open()
     return win and api.nvim_win_is_valid(win)
@@ -61,29 +62,40 @@ return function(draw, ns)
       timer:close()
       timer = nil
     end
+    spinner, frame = nil, 1
+  end
+
+  local function draw_spinner()
+    if not spinner or not open() or not api.nvim_buf_is_valid(spinner.buf) then
+      stop_spinner()
+      return
+    end
+    spinner.mark = api.nvim_buf_set_extmark(spinner.buf, ns, spinner.row, 0, {
+      id = spinner.mark,
+      virt_text = { { frames[frame] } },
+      virt_text_pos = "overlay",
+    })
   end
 
   local function spin(buf, row)
+    spinner = { buf = buf, row = row }
+    draw_spinner()
+    if timer then
+      return
+    end
     local active = assert(vim.uv.new_timer())
     timer = active
-    local frame, mark = 1, nil
-    local function tick()
-      if timer ~= active then
-        return
-      end
-      if not open() then
-        stop_spinner()
-        return
-      end
-      mark = api.nvim_buf_set_extmark(buf, ns, row, 0, {
-        id = mark,
-        virt_text = { { frames[frame] } },
-        virt_text_pos = "overlay",
-      })
-      frame = frame % #frames + 1
-    end
-    tick()
-    active:start(80, 80, vim.schedule_wrap(tick))
+    active:start(
+      80,
+      80,
+      vim.schedule_wrap(function()
+        if timer ~= active then
+          return
+        end
+        frame = frame % #frames + 1
+        draw_spinner()
+      end)
+    )
   end
 
   local function top(line)
@@ -145,13 +157,16 @@ return function(draw, ns)
   end
 
   local function panel(text, origin)
-    stop_spinner()
     if not text then
+      stop_spinner()
       if open() then
         api.nvim_win_close(win, true)
       end
       win, anchor, groups = nil, nil, nil
       return
+    end
+    if not text.running then
+      stop_spinner()
     end
     anchor, groups = origin, text.groups
     layout(text)

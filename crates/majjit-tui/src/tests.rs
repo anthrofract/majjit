@@ -60,10 +60,16 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
     let mut tui = Tui::new(ready(&mut worker)?, None);
     worker.submit(Request::Dispatch(Command::Status))?;
 
-    let WorkerEvent::Progress { finished, running } = next_event(&mut worker)? else {
+    let WorkerEvent::Progress {
+        finished,
+        running,
+        output,
+    } = next_event(&mut worker)?
+    else {
         bail!("expected progress before running jj");
     };
-    tui.show_progress(&finished, &running);
+    assert!(output.is_empty());
+    tui.show_progress(&finished, &running, &output);
     let mut terminal = Terminal::new(TestBackend::new(48, 12))?;
     for status in ["⠋", "⠙"] {
         terminal.draw(|frame| view(&mut tui, frame))?;
@@ -78,6 +84,26 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
             .collect();
         assert_eq!(row.trim_end(), status);
     }
+
+    tui.show_progress(&finished, &running, "Working...\nStill going\n");
+    terminal.draw(|frame| view(&mut tui, frame))?;
+    let screen = terminal.backend().buffer();
+    let row_text = |n| -> String {
+        screen
+            .content
+            .chunks(48)
+            .nth(n)
+            .unwrap()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    assert_eq!(row_text(7), "Working...");
+    assert_eq!(row_text(8), "Still going");
+    assert_eq!(row_text(9), "");
+    assert_eq!(row_text(10), "⠹");
 
     let WorkerEvent::RunJj(_, reply) = next_event(&mut worker)? else {
         bail!("expected jj to run");
