@@ -205,6 +205,10 @@ impl Session {
         self.jj_log.diff_line(self.selected()?)
     }
 
+    pub(crate) fn selected_open_line(&mut self) -> Option<u32> {
+        self.jj_log.open_line(self.selected.as_ref()?)
+    }
+
     pub fn view_target(&self, mode: ViewMode) -> Option<ViewTarget> {
         match mode {
             ViewMode::Default => Some(ViewTarget {

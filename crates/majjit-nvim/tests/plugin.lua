@@ -405,6 +405,21 @@ local function open_fixture()
   end)
 end
 
+-- Opening a folded file starts at its first change without unfolding it
+open()
+vim.fn.search("modified fixture.lua")
+key("o")
+wait(function()
+  return vim.fn.expand("%:t") == "fixture.lua"
+end)
+assert(vim.fn.line(".") == 2 and api.nvim_get_current_line() == "")
+open()
+assert(api.nvim_get_current_line():find("modified fixture.lua") and not contents():find("@@"))
+-- A file loaded for open still unfolds cleanly in the same session
+key("<Tab>")
+assert(diff_row("10  9", context))
+key("q")
+
 open_fixture()
 local deleted, base = diff_row("5  ", removed)
 local inserted, inserted_base = diff_row("  4", added)
@@ -441,6 +456,15 @@ key("<Tab>")
 wait(function()
   return diff_row("   12", fixture[12])
 end)
+
+-- Opening a hunk header starts at the first change in that hunk
+assert(vim.fn.search("@@ -10,5 +9,6 @@", "cw") > 0)
+key("o")
+wait(function()
+  return vim.fn.expand("%:t") == "fixture.lua"
+end)
+assert(vim.fn.line(".") == 12 and api.nvim_get_current_line() == fixture[12])
+open()
 
 -- A deleted row opens at its old line and other rows at their new line
 api.nvim_win_set_cursor(0, { diff_row("5  ", removed), 0 })
@@ -499,6 +523,35 @@ key("@vm")
 assert(vim.deep_equal(opened.target, branch) and vim.deep_equal(opened.opts, {}))
 difft.open = orig_open
 
+key("q")
+
+-- Opening a folded historical revision or a file with an EOF deletion lands on the first change
+jj("new", "-m", "EOF deletion")
+table.remove(fixture, #fixture)
+table.remove(fixture, #fixture)
+vim.fn.writefile(fixture, "fixture.lua")
+open()
+vim.fn.search("modified fixture.lua")
+key("o")
+wait(function()
+  return vim.fn.expand("%:t") == "fixture.lua"
+end)
+assert(vim.fn.line(".") == #fixture and api.nvim_get_current_line() == fixture[#fixture])
+open()
+vim.fn.search("Fixture change")
+key("<Tab>")
+wait(function()
+  return contents():find("Fixture change.-\n.-modified fixture.lua")
+end)
+assert(vim.fn.search("Fixture change", "cw") > 0)
+key("j")
+assert(api.nvim_get_current_line():find("modified fixture.lua"))
+key("o")
+wait(function()
+  return api.nvim_buf_get_name(0):find("/fixture.lua", 1, true)
+end)
+assert(vim.fn.line(".") == 2 and vim.bo.readonly and not vim.bo.modifiable)
+open()
 key("q")
 
 jj("config", "set", "--repo", "snapshot.auto-track", "none()")

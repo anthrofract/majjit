@@ -8,7 +8,7 @@ use crate::{
         SetRevsetMode, SignAction, SimplifyParentsMode, SplitDestination, SplitDestinationType,
         SquashMode, ViewMode,
     },
-    log_tree::{DiffLine, NodeId},
+    log_tree::NodeId,
     prompt::Candidate,
     shell_out::{JjCommand, JjEffect, QueuedJjCommand},
 };
@@ -394,14 +394,12 @@ impl Session {
     }
 
     fn open_file(&mut self, open: impl FnOnce(FileToOpen) -> Result<Option<()>>) -> Result<()> {
+        let line = self.selected_open_line();
         let (Some(commit), Some(file_path)) =
             (self.selected_commit(), self.get_selected_file_path())
         else {
             return self.invalid_selection();
         };
-        let line = self.selected_diff_line().map(|line| match line {
-            DiffLine::Old(n) | DiffLine::New(n) => n,
-        });
 
         let file = if commit.current_working_copy {
             FileToOpen::WorkingCopy {

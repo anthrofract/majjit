@@ -232,6 +232,44 @@ impl JjLog {
         }
     }
 
+    /// Source line to place the cursor on when opening a file, loading frontend diffs on demand
+    pub fn open_line(&mut self, id: &NodeId) -> Option<u32> {
+        if let Some(load) = self.diff_loader.as_ref()
+            && let CommitOrText::Commit(commit) = self.log_tree.get_mut(&id.entry)?
+        {
+            match &id.child {
+                Child::File(path) => {
+                    let file = commit.file_diffs.get_mut(path)?;
+                    if file.status == FileStatus::Deleted {
+                        return None;
+                    }
+                    if !file.loaded
+                        && let Ok(hunks) = load(id.clone())
+                    {
+                        file.diff_hunks = DiffHunk::from_source(hunks);
+                        file.loaded = true;
+                    }
+                    return file.diff_hunks.iter().find_map(DiffHunk::first_change_line);
+                }
+                Child::Hunk(path, index) => {
+                    if let Some(line) = commit
+                        .file_diffs
+                        .get(path)?
+                        .diff_hunks
+                        .get(*index)?
+                        .first_change_line()
+                    {
+                        return Some(line);
+                    }
+                }
+                Child::Root | Child::Line(..) => {}
+            }
+        }
+        self.diff_line(id).map(|line| match line {
+            DiffLine::Old(n) | DiffLine::New(n) => n,
+        })
+    }
+
     pub fn get_tree_commit(&self, id: &NodeId) -> Option<&Commit> {
         match self.log_tree.get(&id.entry)? {
             CommitOrText::Commit(commit) => Some(commit),
@@ -782,6 +820,22 @@ impl DiffHunk {
         let folded = self.is_folded();
         self.unfolded = true;
         folded
+    }
+
+    fn first_change_line(&self) -> Option<u32> {
+        let mut last_new = 0;
+        for line in &self.diff_hunk_lines {
+            let DiffHunkLine::Line { source, .. } = line else {
+                continue;
+            };
+            match (source.old_line, source.new_line) {
+                (Some(_), Some(new)) => last_new = new,
+                (None, Some(new)) => return Some(new),
+                (Some(_), None) => return Some(last_new + 1),
+                (None, None) => {}
+            }
+        }
+        None
     }
 
     /// Line numbers start at 1, so a zero start marks a side without lines

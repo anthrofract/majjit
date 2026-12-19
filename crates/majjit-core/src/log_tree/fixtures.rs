@@ -241,3 +241,34 @@ fn diff_lines_keep_their_text_and_number_each_side_independently() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn first_change_line_skips_leading_context() {
+    let row = |old_line, new_line| SourceLine { old_line, new_line };
+    let cases = [
+        (vec![row(Some(10), Some(10)), row(None, Some(11))], Some(11)),
+        (
+            vec![
+                row(Some(4), Some(4)),
+                row(Some(5), None),
+                row(None, Some(5)),
+            ],
+            Some(5),
+        ),
+        (
+            vec![
+                row(Some(1), Some(1)),
+                row(Some(2), None),
+                row(Some(3), Some(2)),
+            ],
+            Some(2),
+        ),
+        (vec![row(Some(1), None), row(Some(2), Some(1))], Some(1)),
+        (vec![row(Some(8), Some(8)), row(Some(9), None)], Some(9)),
+        (vec![row(None, None)], None),
+    ];
+    for (rows, expected) in cases {
+        let hunk = &DiffHunk::from_source(vec![rows])[0];
+        assert_eq!(hunk.first_change_line(), expected);
+    }
+}
