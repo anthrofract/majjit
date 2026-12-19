@@ -87,6 +87,7 @@ pub struct JjCommandSpec {
 #[derive(Debug)]
 pub enum JjEffect {
     View(JjCommandSpec),
+    Editor(JjCommandSpec),
     Interactive(JjCommandSpec),
 }
 
@@ -368,7 +369,7 @@ impl From<JjCommand> for QueuedJjCommand {
 impl JjEffect {
     pub fn spec(&self) -> &JjCommandSpec {
         match self {
-            Self::View(spec) | Self::Interactive(spec) => spec,
+            Self::View(spec) | Self::Editor(spec) | Self::Interactive(spec) => spec,
         }
     }
 
@@ -394,7 +395,7 @@ impl JjEffect {
 
     pub(crate) fn jj_describe(change_id: &str, global_args: GlobalArgs) -> Self {
         let args = ["describe", change_id];
-        Self::Interactive(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
+        Self::Editor(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr))
     }
 
     pub(crate) fn jj_show(change_id: &str, global_args: GlobalArgs) -> Self {
@@ -417,7 +418,7 @@ impl JjEffect {
 
     pub(crate) fn jj_commit(maybe_file_path: Option<&str>, global_args: GlobalArgs) -> Self {
         let args = ["commit"];
-        Self::Interactive(
+        Self::Editor(
             JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
         )
     }
@@ -464,7 +465,7 @@ impl JjEffect {
         global_args: GlobalArgs,
     ) -> Self {
         let args = ["squash", "--revision", change_id];
-        Self::Interactive(
+        Self::Editor(
             JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
         )
     }
@@ -476,7 +477,7 @@ impl JjEffect {
         global_args: GlobalArgs,
     ) -> Self {
         let args = ["squash", "--from", from_change_id, "--into", into_change_id];
-        Self::Interactive(
+        Self::Editor(
             JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr).file(maybe_file_path),
         )
     }

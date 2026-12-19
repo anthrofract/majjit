@@ -345,12 +345,57 @@ key("t")
 wait(function()
   return panel():find("Working copy changes") and not panel_spinner()
 end)
+local function has_terminal()
+  for _, b in ipairs(api.nvim_list_bufs()) do
+    if api.nvim_buf_is_valid(b) and vim.bo[b].buftype == "terminal" then
+      return true
+    end
+  end
+  return false
+end
+
+-- JJ_EDITOR in the environment is overridden by the native Neovim ui.editor
 vim.env.JJ_EDITOR = "false"
 key("dD")
 wait(function()
-  return panel():find("exited with code")
+  return api.nvim_buf_get_name(0):match("%.jjdescription$") ~= nil
+end)
+assert(vim.bo.buftype == "")
+assert(not has_terminal())
+vim.cmd.quit()
+wait(function()
+  return panel():find("Cancelled")
 end)
 assert(vim.bo.filetype == "majjit")
+assert(not contents():find("Native description"))
+
+key("dD")
+wait(function()
+  return api.nvim_buf_get_name(0):match("%.jjdescription$") ~= nil
+end)
+assert(vim.bo.buftype == "")
+assert(not has_terminal())
+api.nvim_buf_set_lines(0, 0, 1, false, { "Native description" })
+vim.cmd("wq")
+wait(function()
+  return contents():find("Native description")
+end)
+assert(vim.bo.filetype == "majjit")
+assert(not has_terminal())
+assert(jj("log", "-r", "@", "--no-graph", "-T", "description"):find("Native description"))
+
+-- Closing commit editor without saving cancels instead of creating an empty commit
+key("cc")
+wait(function()
+  return api.nvim_buf_get_name(0):match("%.jjdescription$") ~= nil
+end)
+assert(not has_terminal())
+vim.cmd.quit()
+wait(function()
+  return panel():find("Cancelled")
+end)
+assert(vim.bo.filetype == "majjit")
+assert(jj("log", "-r", "@", "--no-graph", "-T", "description"):find("Native description"))
 key("<Esc>")
 jj("describe", "-m", "External change")
 wait(function()

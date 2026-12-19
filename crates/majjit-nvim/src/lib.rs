@@ -420,9 +420,10 @@ fn majjit() -> Result<()> {
         .set_name("@majjit/panel.lua")
         .eval()?;
     let run: Function = lua
-        .load(include_str!("terminal.lua"))
-        .set_name("@majjit/terminal.lua")
-        .eval()?;
+        .load(include_str!("command.lua"))
+        .set_name("@majjit/command.lua")
+        .eval::<Function>()?
+        .call(include_str!("editor_shim.lua"))?;
     let diffs: Function = lua
         .load(include_str!("diffs.lua"))
         .set_name("@majjit/diffs.lua")

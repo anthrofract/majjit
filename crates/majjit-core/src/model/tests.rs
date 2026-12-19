@@ -127,7 +127,7 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
         },
         |effect| {
             let stderr = match effect.as_ref() {
-                JjEffect::Interactive(_) => description,
+                JjEffect::Editor(_) | JjEffect::Interactive(_) => description,
                 JjEffect::View(_) => status,
             };
             Ok(Some(CommandResult {

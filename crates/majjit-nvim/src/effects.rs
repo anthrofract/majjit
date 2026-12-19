@@ -102,6 +102,7 @@ pub(super) fn command(lua: &Lua, effect: &JjEffect, reply: Reply<CommandResult>)
         )?,
     )?;
     data.set("cwd", spec.cwd())?;
+    data.set("terminal", matches!(effect, JjEffect::Interactive(_)))?;
     if let Some(config) = spec.jj_config() {
         let env = lua.create_table()?;
         env.set("JJ_CONFIG", config)?;
