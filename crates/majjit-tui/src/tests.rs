@@ -71,13 +71,13 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
     assert!(output.is_empty());
     tui.show_progress(&finished, &running, &output);
     let mut terminal = Terminal::new(TestBackend::new(48, 12))?;
-    for status in ["⠋", "⠙"] {
+    for status in ["❯ jj status ⠋", "❯ jj status ⠙"] {
         terminal.draw(|frame| view(&mut tui, frame))?;
         let screen = terminal.backend().buffer();
         let row: String = screen
             .content
             .chunks(48)
-            .nth(10)
+            .nth(9)
             .unwrap()
             .iter()
             .map(|cell| cell.symbol())
@@ -100,10 +100,10 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
             .trim_end()
             .to_owned()
     };
-    assert_eq!(row_text(7), "Working...");
-    assert_eq!(row_text(8), "Still going");
-    assert_eq!(row_text(9), "");
-    assert_eq!(row_text(10), "⠹");
+    assert_eq!(row_text(7), "❯ jj status ⠹");
+    assert_eq!(row_text(8), "");
+    assert_eq!(row_text(9), "Working...");
+    assert_eq!(row_text(10), "Still going");
 
     let WorkerEvent::RunJj(_, reply) = next_event(&mut worker)? else {
         bail!("expected jj to run");
@@ -114,7 +114,7 @@ fn queued_command_shows_running_then_its_output() -> Result<()> {
         stderr: "\x1b[?1049h\x1b[1mWorkspace\x1b[0m is clean\x1b[?1049l\n".into(),
     }))?;
     tui.sync(ready(&mut worker)?, false);
-    assert!(!tui.running);
+    assert!(tui.running_row.is_none());
     let info = tui.info_list().unwrap();
     assert_eq!(info.to_string(), "❯ jj status\n\nWorkspace is clean");
     assert!(

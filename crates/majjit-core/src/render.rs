@@ -76,21 +76,19 @@ pub fn info(info: &Info) -> Vec<StyledString> {
     }
 }
 
-/// Include the current command header and any streamed output after earlier output
+/// Command feedback and the zero-based row of the running command
 pub fn progress(
     finished: &[Arc<CommandOutput>],
     running: &[String],
     output: &str,
-) -> Vec<StyledString> {
+) -> (Vec<StyledString>, usize) {
     let mut lines = commands(finished);
+    let running_row = lines.len();
     lines.extend(command_header(running));
     if !output.is_empty() {
         append_output(&mut lines, output);
-        if lines.last().is_some_and(|line| !line.text().is_empty()) {
-            lines.push(StyledString::default());
-        }
     }
-    lines
+    (lines, running_row)
 }
 
 fn commands(finished: &[Arc<CommandOutput>]) -> Vec<StyledString> {
@@ -125,7 +123,8 @@ mod tests {
             },
         ]
         .map(Arc::new);
-        let lines = progress(&finished, &["status".into()], "");
+        let (lines, running_row) = progress(&finished, &["status".into()], "");
+        assert_eq!(running_row, 5);
         assert_eq!(
             lines.iter().map(StyledString::text).collect::<Vec<_>>(),
             [
@@ -151,16 +150,18 @@ mod tests {
 
     #[test]
     fn progress_includes_streamed_output_lines() {
-        let lines = progress(&[], &["git".into(), "fetch".into()], "Line 1\nLine 2\n");
+        let (lines, running_row) =
+            progress(&[], &["git".into(), "fetch".into()], "Line 1\nLine 2\n");
+        assert_eq!(running_row, 0);
         assert_eq!(
             lines.iter().map(StyledString::text).collect::<Vec<_>>(),
-            ["❯ jj git fetch", "", "Line 1", "Line 2", ""]
+            ["❯ jj git fetch", "", "Line 1", "Line 2"]
         );
     }
 
     #[test]
     fn escape_sequences_in_arguments_are_literal_and_truncated_errors_stay_readable() {
-        let lines = progress(&[], &["describe".into(), "\x1b[31mred".into()], "");
+        let (lines, _) = progress(&[], &["describe".into(), "\x1b[31mred".into()], "");
         assert_eq!(lines[0].text(), r"❯ jj describe \x1b[31mred");
         let error = info(&Info::Error("\x1b[31mfailed\x1b[".into()));
         assert!(error[0].text().starts_with("failed"));

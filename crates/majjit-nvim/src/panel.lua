@@ -73,7 +73,7 @@ return function(draw, ns)
     spinner.mark = api.nvim_buf_set_extmark(spinner.buf, ns, spinner.row, 0, {
       id = spinner.mark,
       virt_text = { { frames[frame] } },
-      virt_text_pos = "overlay",
+      virt_text_pos = "eol",
     })
   end
 
@@ -114,9 +114,6 @@ return function(draw, ns)
     end
     width, room = w, h
     if text then
-      if text.running then
-        text.lines[#text.lines + 1] = ""
-      end
       text.lines[#text.lines + 1] = ""
     end
     local count = text and #text.lines or api.nvim_buf_line_count(api.nvim_win_get_buf(win))
@@ -149,10 +146,14 @@ return function(draw, ns)
     if text then
       local buf = api.nvim_win_get_buf(win)
       draw(buf, text)
-      if text.running then
-        spin(buf, count - 2)
+      if text.running_row then
+        spin(buf, text.running_row)
       end
-      top(text.running and math.max(1, count - height + 1) or 1)
+    end
+    if spinner then
+      top(math.min(spinner.row + 1, count - height + 1))
+    elseif text then
+      top(1)
     end
   end
 
@@ -165,7 +166,7 @@ return function(draw, ns)
       win, anchor, groups = nil, nil, nil
       return
     end
-    if not text.running then
+    if not text.running_row then
       stop_spinner()
     end
     anchor, groups = origin, text.groups

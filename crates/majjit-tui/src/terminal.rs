@@ -89,7 +89,7 @@ impl Terminal {
                 break;
             }
             if let Some(tui) = &mut tui
-                && (tui.running || redraw)
+                && (tui.running_row.is_some() || redraw)
             {
                 self.draw(tui)?;
             }

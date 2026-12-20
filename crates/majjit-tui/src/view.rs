@@ -14,7 +14,6 @@ use ratatui::{
 use terminal_colorsaurus::{Color as PaletteColor, ColorPalette};
 
 const FUZZY_HIGHLIGHT_COLOR: Color = Color::LightYellow;
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn view(tui: &mut Tui, frame: &mut Frame) {
     let layout = render_layout(tui, frame.area());
@@ -22,6 +21,7 @@ pub fn view(tui: &mut Tui, frame: &mut Frame) {
     tui.log_list_state
         .set_area(layout[1], tui.selected.as_ref());
     render_log_list(tui, frame.buffer_mut(), layout[1]);
+    tui.update_spinner(frame.count());
     if let Some(input) = &mut tui.input {
         render_text_input(tui.selection_colors.selected, input, frame, layout[2]);
     } else if let Some(info_list) = tui.info_list() {
@@ -30,16 +30,13 @@ pub fn view(tui: &mut Tui, frame: &mut Frame) {
             .border_style(Style::default().fg(Color::Blue));
         let inner = block.inner(layout[2]);
         frame.render_widget(block, layout[2]);
-        if tui.running {
-            // Keep the running command visible below any earlier output
-            let status = Line::raw(SPINNER[frame.count() % SPINNER.len()]);
-            let skip = (info_list.lines.len() + 1).saturating_sub(inner.height.into());
-            let lines = info_list.lines.iter().chain([&status]).skip(skip);
-            for (line, row) in lines.zip(inner.rows()) {
-                frame.render_widget(line, row);
-            }
-        } else {
-            frame.render_widget(info_list, inner);
+        let lines = &info_list.lines;
+        let skip = lines
+            .len()
+            .saturating_sub(inner.height.into())
+            .min(tui.running_row.unwrap_or(0));
+        for (line, row) in lines.iter().skip(skip).zip(inner.rows()) {
+            frame.render_widget(line, row);
         }
     }
 }
@@ -54,7 +51,7 @@ fn render_layout(tui: &Tui, area: Rect) -> std::rc::Rc<[Rect]> {
         let base_height = 3 + fuzzy_lines + divider;
         base_height.min(area.height / 2)
     } else if let Some(info_list) = tui.info_list() {
-        let desired = info_list.lines.len() as u16 + 2 + u16::from(tui.running);
+        let desired = info_list.lines.len() as u16 + 2;
         desired.min(area.height.saturating_sub(4))
     } else {
         0

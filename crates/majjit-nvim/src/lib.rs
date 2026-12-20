@@ -375,10 +375,9 @@ impl UserData for View {
                 return Ok(None);
             };
             let update = lua.create_table()?;
-            let panel = view
-                .highlights
-                .text(lua, render::progress(&finished, &running, &output))?;
-            panel.set("running", true)?;
+            let (lines, running_row) = render::progress(&finished, &running, &output);
+            let panel = view.highlights.text(lua, lines)?;
+            panel.set("running_row", running_row)?;
             update.set("panel", panel)?;
             Ok(Some(update))
         });

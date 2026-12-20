@@ -4,13 +4,15 @@ use ratatui::{layout::Position, text::Text};
 use std::{sync::Arc, time::Instant};
 use terminal_colorsaurus::ColorPalette;
 
+const SPINNER: &[&str] = &[" ⠋", " ⠙", " ⠹", " ⠸", " ⠼", " ⠴", " ⠦", " ⠧", " ⠇", " ⠏"];
+
 pub struct Tui {
     pub display_repository: String,
     pub revset: String,
     pub ignore_immutable: bool,
     pub selected: Option<NodeId>,
     pub saved: Option<NodeId>,
-    pub running: bool,
+    pub running_row: Option<usize>,
     pub selection_colors: SelectionColors,
     pub log_list_state: LogListState,
     pub command_tree: CommandTree,
@@ -31,7 +33,7 @@ impl Tui {
             ignore_immutable: false,
             selected: None,
             saved: None,
-            running: false,
+            running_row: None,
             log_list_state: LogListState::default(),
             command_tree: CommandTree::new(),
             input: None,
@@ -59,7 +61,7 @@ impl Tui {
             self.log_list_state.reindex(session.visible_nodes());
         }
         if changes.info_changed {
-            self.running = false;
+            self.running_row = None;
             self.info = session.info().map(|info| text::text(render::info(info)));
         }
         if changes.selection_changed && !scrolled {
@@ -86,9 +88,19 @@ impl Tui {
         running: &[String],
         output: &str,
     ) {
-        self.running = true;
-        self.info = Some(text::text(render::progress(finished, running, output)));
+        let (lines, running_row) = render::progress(finished, running, output);
+        let mut info = text::text(lines);
+        info.lines[running_row].push_span(SPINNER[0]);
+        self.running_row = Some(running_row);
+        self.info = Some(info);
         self.menu = None;
+    }
+
+    pub fn update_spinner(&mut self, frame: usize) {
+        if let (Some(row), Some(info)) = (self.running_row, &mut self.info) {
+            let spinner = info.lines[row].spans.last_mut().unwrap();
+            spinner.content = SPINNER[frame % SPINNER.len()].into();
+        }
     }
 }
 
