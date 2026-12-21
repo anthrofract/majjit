@@ -11,6 +11,23 @@ mod log;
 pub use help::{help_entry, help_groups};
 pub use log::log;
 
+pub fn header(repository: &str, revset: &str, ignore_immutable: bool) -> StyledString {
+    let mut line = StyledString::builder();
+    line += AnsiColor::BrightRed.on_default();
+    line.push_text("  ");
+    for (label, value) in [("repository: ", repository), ("  revset: ", revset)] {
+        line += AnsiColor::Blue.on_default();
+        line.push_text(label);
+        line += AnsiColor::Green.on_default();
+        push_plain(&mut line, value);
+    }
+    if ignore_immutable {
+        line += AnsiColor::BrightRed.on_default();
+        line.push_text("  --ignore-immutable");
+    }
+    line.build()
+}
+
 // Literal user input (paths, command arguments) must not be interpreted as styling
 fn push_plain(builder: &mut StyledStringBuilder, text: &str) {
     for part in text.split_inclusive(['\x1b', '\n']) {

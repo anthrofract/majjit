@@ -89,7 +89,7 @@ assert(not vim.wo.number and not vim.wo.relativenumber)
 local function header()
   return vim.fn.getline(1)
 end
-local prefix = "repository: " .. workspace .. "  revset: "
+local prefix = "  repository: " .. workspace .. "  revset: "
 assert(vim.startswith(header(), prefix .. "present(@)"), header())
 assert(vim.fn.getline(2) == "" and vim.fn.line(".") == 3)
 key("I")

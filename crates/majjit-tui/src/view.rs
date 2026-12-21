@@ -17,7 +17,7 @@ const FUZZY_HIGHLIGHT_COLOR: Color = Color::LightYellow;
 
 pub fn view(tui: &mut Tui, frame: &mut Frame) {
     let layout = render_layout(tui, frame.area());
-    frame.render_widget(render_header(tui), layout[0]);
+    frame.render_widget(&tui.header, layout[0]);
     tui.log_list_state
         .set_area(layout[1], tui.selected.as_ref());
     render_log_list(tui, frame.buffer_mut(), layout[1]);
@@ -65,23 +65,6 @@ fn render_layout(tui: &Tui, area: Rect) -> std::rc::Rc<[Rect]> {
             Constraint::Length(bottom_height),
         ])
         .split(area)
-}
-
-fn render_header(tui: &Tui) -> Paragraph<'_> {
-    let mut header_spans = vec![
-        Span::styled("repository: ", Style::default().fg(Color::Blue)),
-        Span::styled(&tui.display_repository, Style::default().fg(Color::Green)),
-        Span::raw("  "),
-        Span::styled("revset: ", Style::default().fg(Color::Blue)),
-        Span::styled(&tui.revset, Style::default().fg(Color::Green)),
-    ];
-    if tui.ignore_immutable {
-        header_spans.push(Span::styled(
-            "  --ignore-immutable",
-            Style::default().fg(Color::LightRed),
-        ));
-    }
-    Paragraph::new(Line::from(header_spans))
 }
 
 /// Renders only the rows visible in `area`, starting partway into the first node if needed

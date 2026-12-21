@@ -88,22 +88,6 @@ local function open_diff(diff)
   require("majjit.difftastic").open(diff.target, { file = diff.path, line = diff.line, side = diff.side })
 end
 
-local function draw_header(buf, repository, revset, ignore_immutable)
-  local line, marks = "", {}
-  local function append(text, group)
-    marks[#marks + 1] = { 0, #line, #line + #text, group }
-    line = line .. text
-  end
-  append("repository: ", "MajjitLabel")
-  append(repository, "MajjitValue")
-  append("  revset: ", "MajjitLabel")
-  append(revset, "MajjitValue")
-  if ignore_immutable then
-    append("  --ignore-immutable", "MajjitWarning")
-  end
-  draw(buf, { lines = { line, "" }, marks = marks }, 0, first_node - 1)
-end
-
 local function open(start, panel_factory, run, diff_factory)
   if views[api.nvim_get_current_buf()] then
     return
@@ -129,7 +113,7 @@ local function open(start, panel_factory, run, diff_factory)
   local mapped = {}
   local cleanup
   local pending
-  local repository, revset, ignore_immutable
+  local first_header = true
   local apply
 
   local function cursor_row(target)
@@ -192,9 +176,8 @@ local function open(start, panel_factory, run, diff_factory)
     if not update then
       return
     end
-    if update.repository and not repository then
-      local path = vim.fn.fnamemodify(update.repository, ":~")
-      local name = "majjit://" .. path
+    if update.repository and first_header then
+      local name = "majjit://" .. update.repository
       local taken = false
       for _, other in ipairs(api.nvim_list_bufs()) do
         if api.nvim_buf_get_name(other) == name then
@@ -209,14 +192,11 @@ local function open(start, panel_factory, run, diff_factory)
       if not taken then
         api.nvim_buf_set_name(buf, name)
       end
-      repository = vim.fn.strtrans(path)
+      first_header = false
     end
-    if update.revset then
-      revset = vim.fn.strtrans(update.revset)
-    end
-    if update.ignore_immutable ~= nil and (update.log or ignore_immutable ~= update.ignore_immutable) then
-      ignore_immutable = update.ignore_immutable
-      draw_header(buf, repository, revset, ignore_immutable)
+    if update.header then
+      update.header.lines[2] = ""
+      draw(buf, update.header, 0, first_node - 1)
     end
     if update.log then
       draw_log(buf, update.log)

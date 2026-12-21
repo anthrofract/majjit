@@ -330,14 +330,14 @@ impl Session {
     }
 
     fn apply_set_revset(&mut self, new_revset: String) -> Result<()> {
-        let old_revset = self.revset.clone();
-        self.revset = new_revset;
+        let old_revset = std::mem::replace(&mut self.revset, new_revset);
         match self.sync() {
             Err(err) => {
                 self.display_error_lines(&err);
                 self.revset = old_revset;
             }
             Ok(()) => {
+                self.changes.header_changed |= self.revset != old_revset;
                 self.show_message(format!("Revset set to '{}'", self.revset));
             }
         }

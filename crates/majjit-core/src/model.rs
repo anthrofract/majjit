@@ -16,6 +16,7 @@ pub const DEFAULT_REVSET: &str =
 
 #[derive(Default)]
 pub struct Changes {
+    pub header_changed: bool,
     pub log_changed: bool,
     pub selection_changed: bool,
     pub cleared: bool,
@@ -118,7 +119,10 @@ impl Session {
         jj_log: JjLog,
     ) -> Result<Self> {
         Ok(Self {
-            changes: Changes::default(),
+            changes: Changes {
+                header_changed: true,
+                ..Changes::default()
+            },
             queued_jj_commands: VecDeque::new(),
             command_output: Vec::new(),
             saved: None,
@@ -344,6 +348,7 @@ impl Session {
 
     fn toggle_ignore_immutable(&mut self) {
         self.global_args.ignore_immutable = !self.global_args.ignore_immutable;
+        self.changes.header_changed = true;
     }
 
     fn selected_commit(&self) -> Option<&Commit> {

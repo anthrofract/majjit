@@ -1,15 +1,17 @@
 use crate::{help::Menu, input::TextInput, log_list::LogListState, text, view::SelectionColors};
 use majjit_core::{CommandOutput, NodeId, Session, command_tree::CommandTree, render};
-use ratatui::{layout::Position, text::Text};
+use ratatui::{
+    layout::Position,
+    text::{Line, Text},
+};
 use std::{sync::Arc, time::Instant};
 use terminal_colorsaurus::ColorPalette;
 
 const SPINNER: &[&str] = &[" ⠋", " ⠙", " ⠹", " ⠸", " ⠼", " ⠴", " ⠦", " ⠧", " ⠇", " ⠏"];
 
 pub struct Tui {
-    pub display_repository: String,
-    pub revset: String,
-    pub ignore_immutable: bool,
+    display_repository: String,
+    pub header: Line<'static>,
     pub selected: Option<NodeId>,
     pub saved: Option<NodeId>,
     pub running_row: Option<usize>,
@@ -28,9 +30,8 @@ impl Tui {
     pub fn new(session: &mut Session, palette: Option<&ColorPalette>) -> Self {
         let mut tui = Self {
             display_repository: format_repository_for_display(session.repository()),
+            header: Line::default(),
             selection_colors: SelectionColors::new(palette),
-            revset: String::new(),
-            ignore_immutable: false,
             selected: None,
             saved: None,
             running_row: None,
@@ -51,12 +52,17 @@ impl Tui {
     }
 
     pub fn sync(&mut self, session: &mut Session, scrolled: bool) {
-        session.revset().clone_into(&mut self.revset);
-        self.ignore_immutable = session.ignore_immutable();
         self.selected = session.selected().cloned();
         self.saved = session.saved().cloned();
 
         let changes = session.take_changes();
+        if changes.header_changed {
+            self.header = text::line(render::header(
+                &self.display_repository,
+                session.revset(),
+                session.ignore_immutable(),
+            ));
+        }
         if changes.log_changed {
             self.log_list_state.reindex(session.visible_nodes());
         }

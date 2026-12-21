@@ -12,13 +12,7 @@ pub(super) struct Highlights(HashMap<Style, LuaString>);
 impl Highlights {
     pub(super) fn restore(&self, lua: &Lua) -> Result<()> {
         define(lua, "MajjitSelected", Style::new().bold())?;
-        for (name, color) in [
-            ("MajjitLabel", AnsiColor::Blue),
-            ("MajjitValue", AnsiColor::Green),
-            ("MajjitWarning", AnsiColor::BrightRed),
-        ] {
-            define(lua, name, color.on_default())?;
-        }
+        define(lua, "MajjitLabel", AnsiColor::Blue.on_default())?;
         for (&style, name) in &self.0 {
             define(lua, name, style)?;
         }

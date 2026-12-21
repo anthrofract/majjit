@@ -176,7 +176,7 @@ fn expanded_diff_with_saved_change_and_selected_file() -> Result<()> {
     let terminal = assert_screen(
         &[Command::SaveSelection, Command::MoveIn],
         &[
-            "repository: demo  revset: @ | root()",
+            "  repository: demo  revset: @ | root()",
             "",
             "@ ▾ qpzmwktr topic abc12345",
             "│   Rename parser",
@@ -211,7 +211,7 @@ fn folded_change_with_prefilled_description_prompt() -> Result<()> {
     assert_screen(
         &[Command::ToggleLogListFold, Command::DescribeInline],
         &[
-            "repository: demo  revset: @ | root()",
+            "  repository: demo  revset: @ | root()",
             "",
             "@ ▸ qpzmwktr topic abc12345",
             "│   Rename parser",

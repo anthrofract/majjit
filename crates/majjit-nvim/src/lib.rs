@@ -121,9 +121,23 @@ impl View {
         }
         let changes = session.take_changes();
         let update = lua.create_table()?;
+        if changes.header_changed {
+            let vim_fn = lua.globals().get::<Table>("vim")?.get::<Table>("fn")?;
+            let path = vim_fn
+                .get::<Function>("fnamemodify")?
+                .call::<mlua::String>((session.repository(), ":~"))?;
+            let strtrans: Function = vim_fn.get("strtrans")?;
+            let repository = strtrans.call::<mlua::String>(&path)?;
+            let revset = strtrans.call::<mlua::String>(session.revset())?;
+            let header = render::header(
+                repository.to_str()?.as_ref(),
+                revset.to_str()?.as_ref(),
+                session.ignore_immutable(),
+            );
+            update.set("repository", path)?;
+            update.set("header", self.highlights.text(lua, [header])?)?;
+        }
         if changes.log_changed {
-            update.set("repository", session.repository())?;
-            update.set("revset", session.revset())?;
             self.rows.clear();
             const FIRST_NODE: usize = 3; // Header and blank line precede the first node
             self.diffs.retain(|id, _| session.contains_commit(id));
@@ -188,7 +202,6 @@ impl View {
         } else if self.help || self.tree.is_pending() {
             update.set("panel", menu(&mut self.highlights, lua, &self.tree)?)?;
         }
-        update.set("ignore_immutable", session.ignore_immutable())?;
         Ok(update)
     }
 
