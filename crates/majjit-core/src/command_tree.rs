@@ -88,12 +88,6 @@ impl CommandTreeNode {
         }
     }
 
-    fn new_action_with_children(action: Command) -> Self {
-        let mut node = Self::new_children();
-        node.action = Some(action);
-        node
-    }
-
     fn descendant(&self, keys: &[Key]) -> Option<&Self> {
         keys.iter()
             .try_fold(self, |node, key| node.children.as_ref()?.nodes.get(key))
@@ -122,23 +116,19 @@ impl MenuBuilder<'_> {
         submenu_group: &'static str,
         build: impl FnOnce(&mut MenuBuilder<'_>),
     ) {
-        let mut node = CommandTreeNode::new_children();
-        build(&mut MenuBuilder {
-            group: submenu_group,
-            children: node.children.as_mut().unwrap(),
-        });
-        self.children
-            .add_child(self.group, text, Key::Char(key), node);
+        self.menu_with_action(key, text, submenu_group, None, build);
     }
 
-    fn save_then(
+    fn menu_with_action(
         &mut self,
         key: char,
         text: &'static str,
         submenu_group: &'static str,
+        action: Option<Command>,
         build: impl FnOnce(&mut MenuBuilder<'_>),
     ) {
-        let mut node = CommandTreeNode::new_action_with_children(Command::SaveSelection);
+        let mut node = CommandTreeNode::new_children();
+        node.action = action;
         build(&mut MenuBuilder {
             group: submenu_group,
             children: node.children.as_mut().unwrap(),
@@ -155,7 +145,7 @@ impl MenuBuilder<'_> {
         dest_text: &'static str,
         command: Command,
     ) {
-        self.save_then(key, text, dest_group, |m| {
+        self.menu_with_action(key, text, dest_group, Some(Command::SaveSelection), |m| {
             m.action(Key::Enter, dest_text, command);
         });
     }
@@ -263,7 +253,7 @@ fn add_rebase_source(
     group: &'static str,
     [after_group, before_group, onto_group]: [&'static str; 3],
 ) {
-    m.save_then(key, text, group, |m| {
+    m.menu_with_action(key, text, group, Some(Command::SaveSelection), |m| {
         for (dest_key, dest_label, dest_group, destination_type) in [
             (
                 'a',
@@ -1161,6 +1151,19 @@ fn build_bindings() -> CommandTreeNode {
             );
             m.cmd('n', "By name and path", Command::WorkspaceAddNamed);
         });
+        for (key, label, action) in [
+            (
+                'e',
+                "Edit default workspace @",
+                Command::WorkspaceEditDefault,
+            ),
+            ('E', "Edit workspace @", Command::WorkspaceEdit),
+        ] {
+            m.menu_with_action(key, label, label, Some(action), |m| {
+                m.action(Key::Enter, "Select change", Command::WorkspaceEditConfirm);
+                m.cmd('m', "New after trunk", Command::WorkspaceNewAfterTrunk);
+            });
+        }
         m.menu('f', "Forget", "Workspace forget", |m| {
             m.cmd('c', "Current", Command::WorkspaceForgetCurrent);
             m.cmd('/', "Target", Command::WorkspaceForgetFuzzy);

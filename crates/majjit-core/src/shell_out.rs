@@ -221,11 +221,6 @@ impl JjCommandSpec {
         "jj"
     }
 
-    /// The short subcommand arguments shown in progress and command output headers
-    pub fn display_args(&self) -> &[String] {
-        &self.args
-    }
-
     pub fn cwd(&self) -> &Path {
         if self.use_caller_cwd {
             &self.global_args.caller_cwd
@@ -339,11 +334,27 @@ impl QueuedJjCommand {
     }
 
     pub fn args(&self) -> &[String] {
-        self.spec().display_args()
+        &self.spec().args
+    }
+
+    pub(crate) fn display_args(&self, current_repository: &str) -> Cow<'_, [String]> {
+        let target = &self.spec().global_args.repository;
+        if target.as_ref() == current_repository {
+            return Cow::Borrowed(self.args());
+        }
+        let mut args = Vec::with_capacity(self.args().len() + 2);
+        args.push("-R".into());
+        args.push(shell_words::quote(target).into_owned());
+        args.extend_from_slice(self.args());
+        Cow::Owned(args)
     }
 
     pub fn sync(&self) -> bool {
         self.spec().sync
+    }
+
+    pub fn update_stale(&self) -> JjCommand {
+        JjCommand::jj_workspace_update_stale(self.spec().global_args.clone())
     }
 
     fn spec(&self) -> &JjCommandSpec {
@@ -509,6 +520,11 @@ impl JjEffect {
 }
 
 impl JjCommand {
+    pub(crate) fn with_caller_cwd(mut self) -> Self {
+        self.0.use_caller_cwd = true;
+        self
+    }
+
     pub fn run(&self) -> Result<String, JjCommandError> {
         let output = self
             .0
@@ -1016,14 +1032,8 @@ impl JjCommand {
         }
     }
 
-    pub fn jj_workspace_list_names(global_args: GlobalArgs) -> Self {
-        let args = [
-            "workspace",
-            "list",
-            "--ignore-working-copy",
-            "-T",
-            r#"name ++ "\n""#,
-        ];
+    fn jj_workspace_list(template: &str, global_args: GlobalArgs) -> Self {
+        let args = ["workspace", "list", "--ignore-working-copy", "-T", template];
         Self(JjCommandSpec::new_no_color(
             &args,
             global_args,
@@ -1031,19 +1041,23 @@ impl JjCommand {
         ))
     }
 
-    pub fn jj_workspace_list_current_name(global_args: GlobalArgs) -> Self {
-        let args = [
-            "workspace",
-            "list",
-            "--ignore-working-copy",
-            "-T",
-            r#"if(target.current_working_copy(), name ++ "\n")"#,
-        ];
-        Self(JjCommandSpec::new_no_color(
-            &args,
+    pub fn jj_workspace_list_roots(global_args: GlobalArgs) -> Self {
+        Self::jj_workspace_list(
+            r#"name.substr(0) ++ "\0" ++ if(current_workspace, ".", if(root, root.absolute())) ++ "\0""#,
             global_args,
-            ReturnOutput::Stdout,
-        ))
+        )
+    }
+
+    pub fn jj_workspace_list_names(global_args: GlobalArgs) -> Self {
+        // Render the raw name rather than a quoted revset symbol
+        Self::jj_workspace_list(r#"name.substr(0) ++ "\0""#, global_args)
+    }
+
+    pub fn jj_workspace_list_current_name(global_args: GlobalArgs) -> Self {
+        Self::jj_workspace_list(
+            r#"if(target.current_working_copy(), name ++ "\n")"#,
+            global_args,
+        )
     }
 
     pub fn jj_workspace_add(
@@ -1057,9 +1071,7 @@ impl JjCommand {
             args.push(n);
         }
         args.push(destination);
-        let mut spec = JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr);
-        spec.use_caller_cwd = true;
-        Self(spec)
+        Self(JjCommandSpec::new(&args, global_args, ReturnOutput::Stderr)).with_caller_cwd()
     }
 
     pub fn jj_workspace_forget(names: &[&str], global_args: GlobalArgs) -> Self {

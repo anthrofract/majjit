@@ -118,6 +118,10 @@ impl Session {
             Command::Status => self.jj_status(),
             Command::Undo => self.jj_undo(),
             Command::View { mode } => self.jj_view(mode),
+            Command::WorkspaceEdit => self.jj_workspace_edit(false),
+            Command::WorkspaceEditDefault => self.jj_workspace_edit(true),
+            Command::WorkspaceEditConfirm => self.jj_workspace_edit_confirm(false),
+            Command::WorkspaceNewAfterTrunk => self.jj_workspace_edit_confirm(true),
             Command::WorkspaceForgetAtSelection => self.jj_workspace_forget_at_selection(),
             Command::WorkspaceForgetCurrent => self.jj_workspace_forget_current(),
             Command::WorkspaceForgetFuzzy => self.jj_workspace_forget_fuzzy(),
@@ -229,11 +233,12 @@ impl Session {
         )
     }
 
-    fn get_workspace_names(&self) -> Result<Vec<String>> {
-        self.run_lines(
-            JjCommand::jj_workspace_list_names(self.global_args.clone()),
-            true,
-        )
+    fn workspace_candidates(&self) -> Result<Vec<Candidate>> {
+        let names = JjCommand::jj_workspace_list_names(self.global_args.clone()).run()?;
+        Ok(names
+            .split_terminator('\0')
+            .map(|name| Candidate::from_display(name.to_owned()))
+            .collect())
     }
 
     fn get_git_remote_names(&self) -> Result<Vec<String>> {
@@ -430,7 +435,6 @@ impl Session {
             ),
         };
         if open(file)?.is_none() {
-            self.clear();
             return self.cancelled();
         }
         self.show_message(message);
@@ -1386,17 +1390,64 @@ impl Session {
         });
     }
 
+    fn jj_workspace_edit(&mut self, default_only: bool) -> Result<()> {
+        let listing = JjCommand::jj_workspace_list_roots(self.global_args.clone()).run()?;
+        let mut fields = listing.split_terminator('\0');
+        let mut workspaces = std::iter::from_fn(|| Some((fields.next()?, fields.next()?)));
+        if default_only {
+            let Some((_, root)) = workspaces.find(|(name, _)| *name == "default") else {
+                anyhow::bail!("No workspace named default");
+            };
+            return self.select_edit_workspace(root.to_owned());
+        }
+        let candidates = workspaces
+            .map(|(name, root)| Candidate {
+                display: name.to_owned(),
+                target: Some(root.into()),
+            })
+            .collect();
+        self.start_selection(
+            "Edit workspace @",
+            candidates,
+            false,
+            Self::select_edit_workspace,
+        );
+        Ok(())
+    }
+
+    fn select_edit_workspace(&mut self, root: String) -> Result<()> {
+        anyhow::ensure!(!root.is_empty(), "Workspace has no recorded path");
+        self.edit_workspace = Some(root);
+        Ok(())
+    }
+
+    fn jj_workspace_edit_confirm(&mut self, new_after_trunk: bool) -> Result<()> {
+        let Some(root) = self.edit_workspace.take() else {
+            return self.invalid_selection();
+        };
+        let mut args = self.global_args.clone();
+        // The recorded path can be stale after moving the current workspace
+        if root != "." {
+            args.repository = root.into();
+        }
+        let cmd = if new_after_trunk {
+            JjCommand::jj_new("trunk()", &[], args)
+        } else {
+            let Some(change_id) = self.get_selected_change_id() else {
+                return self.invalid_selection();
+            };
+            JjCommand::jj_edit(change_id, args)
+        };
+        self.queue_jj_command(cmd.with_caller_cwd())
+    }
+
     fn jj_workspace_forget_current(&mut self) -> Result<()> {
         let cmd = JjCommand::jj_workspace_forget(&[], self.global_args.clone());
         self.queue_jj_command(cmd)
     }
 
     fn jj_workspace_forget_fuzzy(&mut self) -> Result<()> {
-        let candidates = self
-            .get_workspace_names()?
-            .into_iter()
-            .map(Candidate::from_display)
-            .collect();
+        let candidates = self.workspace_candidates()?;
         self.start_selection("Workspace forget", candidates, false, |session, name| {
             let cmd = JjCommand::jj_workspace_forget(&[&name], session.global_args.clone());
             session.queue_jj_command(cmd)
@@ -1415,11 +1466,7 @@ impl Session {
     }
 
     fn jj_workspace_list(&mut self) -> Result<()> {
-        let candidates = self
-            .get_workspace_names()?
-            .into_iter()
-            .map(Candidate::from_display)
-            .collect();
+        let candidates = self.workspace_candidates()?;
         self.start_selection("Workspaces", candidates, false, |_, _| Ok(()));
         Ok(())
     }

@@ -80,6 +80,7 @@ pub struct Session {
     queued_jj_commands: VecDeque<QueuedJjCommand>,
     command_output: Vec<Arc<CommandOutput>>,
     saved: Option<NodeId>,
+    edit_workspace: Option<String>,
     jj_log: JjLog,
     operation_id: Option<String>,
     selected: Option<NodeId>,
@@ -125,6 +126,7 @@ impl Session {
             queued_jj_commands: VecDeque::new(),
             command_output: Vec::new(),
             saved: None,
+            edit_workspace: None,
             jj_log,
             operation_id: None,
             selected: None,
@@ -451,12 +453,14 @@ impl Session {
         self.pending_prompt = None;
         self.set_info(None);
         self.saved = None;
+        self.edit_workspace = None;
         self.queued_jj_commands.clear();
         self.command_output.clear();
     }
 
     /// User cancelled an action (e.g., closed editor without entering input)
     fn cancelled(&mut self) -> Result<()> {
+        self.clear();
         self.show_message("Cancelled");
         Ok(())
     }
@@ -510,6 +514,7 @@ impl Session {
         on_submit: impl FnOnce(&mut Session, String) -> Result<()> + Send + 'static,
     ) {
         if candidates.is_empty() && !allow_custom {
+            self.clear();
             self.show_message(format!("No matches for {title}"));
             return;
         }
@@ -551,13 +556,9 @@ impl Session {
         let stderr = stale_workspace_stderr(err)?;
         self.command_output
             .push(Arc::new(CommandOutput::StaleWorkspace(stderr)));
-        self.update_stale_first();
-        Ok(())
-    }
-
-    fn update_stale_first(&mut self) {
         self.queued_jj_commands
             .push_front(JjCommand::jj_workspace_update_stale(self.global_args.clone()).into());
+        Ok(())
     }
 
     /// Drain the queue, reporting progress before each command, on retries, and as output streams
@@ -572,20 +573,19 @@ impl Session {
         }
         let mut retried_stale = false;
         while let Some(cmd) = self.queued_jj_commands.pop_front() {
-            progress(&self.command_output, cmd.args(), "")?;
+            let args = cmd.display_args(&self.global_args.repository);
+            progress(&self.command_output, &args, "")?;
+            let result = cmd.run(capture_views, &mut run_effect, |output| {
+                progress(&self.command_output, &args, output)
+            });
             let record = |output| {
                 Arc::new(CommandOutput::Command {
-                    args: cmd.args().to_vec(),
+                    args: args.into_owned(),
                     output,
                 })
             };
-            match cmd.run(capture_views, &mut run_effect, |output| {
-                progress(&self.command_output, cmd.args(), output)
-            }) {
-                Ok(None) => {
-                    self.clear();
-                    return self.cancelled();
-                }
+            match result {
+                Ok(None) => return self.cancelled(),
                 Ok(Some(output)) => {
                     let is_update_stale = cmd.args() == ["workspace", "update-stale"];
                     if !is_update_stale {
@@ -614,8 +614,9 @@ impl Session {
                         break;
                     }
                     retried_stale = true;
+                    let update_stale = cmd.update_stale();
                     self.queued_jj_commands.push_front(cmd);
-                    self.update_stale_first();
+                    self.queued_jj_commands.push_front(update_stale.into());
                 }
             }
         }

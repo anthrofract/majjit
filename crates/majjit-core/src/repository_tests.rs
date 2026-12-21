@@ -564,6 +564,71 @@ fn custom_commands_and_workspace_destinations_are_relative_to_the_caller() -> Re
 }
 
 #[test]
+fn workspace_edit_uses_the_change_selected_at_confirmation() -> Result<()> {
+    in_repo(|repo| {
+        jj(repo, &["workspace", "add", "-r", "@", "../other workspace"])?;
+        fs::write(repo.join("notes.txt"), "parent\n")?;
+        jj(repo, &["commit", "-m", "parent"])?;
+        let mut s = session(repo)?;
+        let current = s.selected().unwrap().clone();
+        dispatch(&mut s, Command::WorkspaceEdit)?;
+        s.submit_prompt(Some(Answer::Choice(1)))?;
+        drain(&mut s)?;
+        let other = repo.with_file_name("other workspace");
+        assert!(!other.join("notes.txt").exists());
+
+        let parent = s
+            .visible_nodes()
+            .find(|n| n.id.kind() == NodeKind::Commit && n.id != current)
+            .unwrap()
+            .id;
+        assert!(s.select(parent.clone()));
+        dispatch(&mut s, Command::WorkspaceEditConfirm)?;
+        drain(&mut s)?;
+        let lines = crate::render::info(s.info().unwrap());
+        let header = shell_words::split(lines[0].text())?;
+        assert_eq!(&header[..3], ["❯", "jj", "-R"]);
+        assert_eq!(Path::new(&header[3]), other.canonicalize()?);
+        assert_eq!(header[4], "edit");
+        let edited = jj(&other, &["log", "-r", "@", "-G", "-T", "commit_id"])?;
+        assert_eq!(parent.commit_id(), Some(edited.as_str()));
+        assert_eq!(s.selected(), Some(&current));
+        Ok(())
+    })
+}
+
+#[test]
+fn workspace_new_checks_out_a_child_of_immutable_trunk_in_the_chosen_workspace() -> Result<()> {
+    in_repo(|repo| {
+        jj(repo, &["commit", "-m", "base"])?;
+        jj(repo, &["bookmark", "create", "base", "-r", "@-"])?;
+        jj(
+            repo,
+            &[
+                "config",
+                "set",
+                "--repo",
+                r#"revset-aliases."trunk()""#,
+                "base",
+            ],
+        )?;
+        jj(repo, &["workspace", "add", "-r", "@", "../other"])?;
+        let id = |rev| jj(repo, &["log", "-G", "-r", rev, "-T", "commit_id"]);
+        let current = id("@")?;
+        let mut s = session(repo)?;
+        dispatch(&mut s, Command::WorkspaceEdit)?;
+        s.submit_prompt(Some(Answer::Choice(1)))?;
+        dispatch(&mut s, Command::WorkspaceNewAfterTrunk)?;
+        drain(&mut s)?;
+
+        assert_eq!(id("@")?, current);
+        assert_ne!(id("other@")?, current);
+        assert_eq!(id("other@-")?, id("trunk() & immutable()")?);
+        Ok(())
+    })
+}
+
+#[test]
 fn file_revsets_resolve_from_the_workspace_root() -> Result<()> {
     in_repo(|repo| {
         fs::write(repo.join("notes.txt"), "selected\n")?;

@@ -70,7 +70,9 @@ impl Tui {
         if changes.cleared {
             self.command_tree.clear();
             self.menu = None;
-        } else if self.info.is_some() || session.prompt().is_some() {
+        } else if self.info.is_some()
+            || (session.prompt().is_some() && !self.command_tree.is_pending())
+        {
             self.menu = None;
         }
         if let Some(prompt) = session.prompt() {
