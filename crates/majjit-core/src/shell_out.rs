@@ -49,6 +49,7 @@ fn decode_utf8(bytes: Vec<u8>) -> String {
 }
 
 const DEFAULT_CONFIGS: &[&str] = &[
+    "snapshot.auto-update-stale=true",
     "template-aliases.\"format_short_change_id(id)\"=format_short_id(id)",
     "template-aliases.\"format_short_id(id)\"=id.shortest(8)",
     r#"template-aliases."format_short_signature(signature)"="coalesce(signature.email(), email_placeholder)""#,
@@ -351,10 +352,6 @@ impl QueuedJjCommand {
 
     pub fn sync(&self) -> bool {
         self.spec().sync
-    }
-
-    pub fn update_stale(&self) -> JjCommand {
-        JjCommand::jj_workspace_update_stale(self.spec().global_args.clone())
     }
 
     fn spec(&self) -> &JjCommandSpec {
@@ -1112,17 +1109,13 @@ impl JjCommand {
 #[derive(Debug)]
 pub enum JjCommandError {
     Failed { stderr: String },
-    StaleWorkspace { stderr: String },
     Other { err: anyhow::Error },
 }
 
 impl JjCommandError {
     fn new_failed(stderr: &str) -> Self {
-        let stderr = ANSI.replace_all(stderr, "$1").trim().to_owned();
-        if is_stale_workspace_error(&stderr) {
-            Self::StaleWorkspace { stderr }
-        } else {
-            Self::Failed { stderr }
+        Self::Failed {
+            stderr: ANSI.replace_all(stderr, "$1").trim().to_owned(),
         }
     }
 
@@ -1134,17 +1127,13 @@ impl JjCommandError {
 impl std::fmt::Display for JjCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Failed { stderr } | Self::StaleWorkspace { stderr } => write!(f, "{stderr}"),
+            Self::Failed { stderr } => write!(f, "{stderr}"),
             Self::Other { err } => err.fmt(f),
         }
     }
 }
 
 impl std::error::Error for JjCommandError {}
-
-fn is_stale_workspace_error(message: &str) -> bool {
-    strip_ansi(message).contains("Run `jj workspace update-stale` to ")
-}
 
 fn combine_output(stdout: String, stderr: String) -> String {
     match (stdout.is_empty(), stderr.is_empty()) {

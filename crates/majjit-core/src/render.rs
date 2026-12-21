@@ -97,14 +97,8 @@ fn commands(finished: &[Arc<CommandOutput>]) -> Vec<StyledString> {
         if index > 0 {
             lines.push(StyledString::default());
         }
-        let output = match entry.as_ref() {
-            CommandOutput::Command { args, output } => {
-                lines.extend(command_header(args));
-                output
-            }
-            CommandOutput::StaleWorkspace(output) => output,
-        };
-        append_output(&mut lines, output);
+        lines.extend(command_header(&entry.args));
+        append_output(&mut lines, &entry.output);
     }
     lines
 }
@@ -116,19 +110,24 @@ mod tests {
     #[test]
     fn command_feedback_separates_finished_commands_but_not_the_running_one() {
         let finished = [
-            CommandOutput::StaleWorkspace("The working copy is stale\n".into()),
-            CommandOutput::Command {
+            CommandOutput {
+                args: vec!["describe".into()],
+                output: "Updated description\n".into(),
+            },
+            CommandOutput {
                 args: vec!["workspace".into(), "update-stale".into()],
                 output: "\x1b[32mUpdated\x1b[0m working copy\n".into(),
             },
         ]
         .map(Arc::new);
         let (lines, running_row) = progress(&finished, &["status".into()], "");
-        assert_eq!(running_row, 5);
+        assert_eq!(running_row, 7);
         assert_eq!(
             lines.iter().map(StyledString::text).collect::<Vec<_>>(),
             [
-                "The working copy is stale",
+                "❯ jj describe",
+                "",
+                "Updated description",
                 "",
                 "❯ jj workspace update-stale",
                 "",
@@ -138,14 +137,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            lines[2].as_str().span(0).unwrap().style,
+            lines[4].as_str().span(0).unwrap().style,
             AnsiColor::Yellow.on_default()
         );
         assert_eq!(
-            lines[4].as_str().span(0).unwrap().style,
+            lines[6].as_str().span(0).unwrap().style,
             AnsiColor::Green.on_default()
         );
-        assert_eq!(lines[4].as_str().span(1).unwrap().style, Style::new());
+        assert_eq!(lines[6].as_str().span(1).unwrap().style, Style::new());
     }
 
     #[test]

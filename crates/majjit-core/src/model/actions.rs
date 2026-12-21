@@ -209,7 +209,6 @@ impl Session {
                 Ok(())
             }
         }
-        .or_else(|err| self.handle_error(err))
     }
 
     fn run_lines(&self, cmd: JjCommand, sort_dedup: bool) -> Result<Vec<String>> {

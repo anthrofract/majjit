@@ -30,13 +30,9 @@ pub enum Info {
 }
 
 /// Output recorded while working through the jj command queue, including ANSI styling
-pub enum CommandOutput {
-    Command {
-        args: Vec<String>,
-        output: String,
-    },
-    /// A stale workspace reported outside a queued command, recovered by `update-stale`
-    StaleWorkspace(String),
+pub struct CommandOutput {
+    pub args: Vec<String>,
+    pub output: String,
 }
 
 struct PendingPrompt {
@@ -111,7 +107,7 @@ impl Session {
     ) -> Result<Self> {
         let repository = JjCommand::jj_ensure_valid_repo(repository, &caller_cwd)?;
         let mut session = Self::with_log(repository, caller_cwd, revset, JjLog::new(diff_loader))?;
-        session.sync().or_else(|err| session.handle_error(err))?;
+        session.sync()?;
         Ok(session)
     }
 
@@ -540,7 +536,7 @@ impl Session {
         let Some(value) = pending.prompt.resolve(answer)? else {
             return self.cancelled();
         };
-        (pending.on_submit)(self, value).or_else(|err| self.handle_error(err))
+        (pending.on_submit)(self, value)
     }
 
     fn queue_jj_command(&mut self, cmd: impl Into<QueuedJjCommand>) -> Result<()> {
@@ -552,16 +548,7 @@ impl Session {
         Ok(())
     }
 
-    fn handle_error(&mut self, err: anyhow::Error) -> Result<()> {
-        let stderr = stale_workspace_stderr(err)?;
-        self.command_output
-            .push(Arc::new(CommandOutput::StaleWorkspace(stderr)));
-        self.queued_jj_commands
-            .push_front(JjCommand::jj_workspace_update_stale(self.global_args.clone()).into());
-        Ok(())
-    }
-
-    /// Drain the queue, reporting progress before each command, on retries, and as output streams
+    /// Drain the queue, reporting progress before each command and as output streams
     pub(crate) fn process_jj_command_queue(
         &mut self,
         capture_views: bool,
@@ -571,7 +558,6 @@ impl Session {
         if self.queued_jj_commands.is_empty() {
             return Ok(());
         }
-        let mut retried_stale = false;
         while let Some(cmd) = self.queued_jj_commands.pop_front() {
             let args = cmd.display_args(&self.global_args.repository);
             progress(&self.command_output, &args, "")?;
@@ -579,7 +565,7 @@ impl Session {
                 progress(&self.command_output, &args, output)
             });
             let record = |output| {
-                Arc::new(CommandOutput::Command {
+                Arc::new(CommandOutput {
                     args: args.into_owned(),
                     output,
                 })
@@ -587,20 +573,9 @@ impl Session {
             match result {
                 Ok(None) => return self.cancelled(),
                 Ok(Some(output)) => {
-                    let is_update_stale = cmd.args() == ["workspace", "update-stale"];
-                    if !is_update_stale {
-                        retried_stale = false;
-                    }
                     self.command_output.push(record(output));
-                    if self.queued_jj_commands.is_empty()
-                        && cmd.sync()
-                        && let Err(err) = self.sync()
-                    {
-                        if retried_stale {
-                            return Err(err);
-                        }
-                        retried_stale = true;
-                        self.handle_error(err)?;
+                    if self.queued_jj_commands.is_empty() && cmd.sync() {
+                        self.sync()?;
                     }
                 }
                 Err(JjCommandError::Other { err }) => return Err(err),
@@ -608,29 +583,11 @@ impl Session {
                     self.command_output.push(record(stderr));
                     break;
                 }
-                Err(JjCommandError::StaleWorkspace { stderr }) => {
-                    self.command_output.push(record(stderr));
-                    if retried_stale {
-                        break;
-                    }
-                    retried_stale = true;
-                    let update_stale = cmd.update_stale();
-                    self.queued_jj_commands.push_front(cmd);
-                    self.queued_jj_commands.push_front(update_stale.into());
-                }
             }
         }
         let output = std::mem::take(&mut self.command_output);
         self.clear();
         self.set_info(Some(Info::Commands(output)));
         Ok(())
-    }
-}
-
-fn stale_workspace_stderr(err: anyhow::Error) -> Result<String> {
-    match err.downcast::<JjCommandError>() {
-        Ok(JjCommandError::StaleWorkspace { stderr }) => Ok(stderr),
-        Ok(err) => Err(err.into()),
-        Err(err) => Err(err),
     }
 }

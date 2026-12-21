@@ -1,4 +1,4 @@
-use super::{CommandOutput, FileToOpen, Info, Session, fixture};
+use super::{FileToOpen, Info, Session, fixture};
 use crate::{
     CommandResult, NodeId, NodeKind,
     command::{Command, SquashMode, ViewMode},
@@ -31,10 +31,7 @@ fn command_feedback(session: &Session) -> Vec<(String, &str)> {
     };
     finished
         .iter()
-        .map(|entry| match entry.as_ref() {
-            CommandOutput::Command { args, output } => (args.join(" "), output.as_str()),
-            CommandOutput::StaleWorkspace(_) => panic!("Unexpected stale workspace"),
-        })
+        .map(|entry| (entry.args.join(" "), entry.output.as_str()))
         .collect()
 }
 
@@ -119,8 +116,7 @@ fn queue_shows_progress_between_effects_and_keeps_their_output() -> Result<()> {
         false,
         |finished, args, _| {
             if let Some(first) = finished.first() {
-                assert!(matches!(first.as_ref(),
-                    CommandOutput::Command { output, .. } if output == description));
+                assert_eq!(first.output, description);
             }
             progress.push((finished.len(), args.join(" ")));
             Ok(())

@@ -1,6 +1,6 @@
 use crate::{
-    CommandOutput, CommandResult, FileToOpen, Info, JjEffect, NodeKind, OperationMonitor, Reply,
-    Request, Session, Worker, WorkerEvent,
+    CommandResult, FileToOpen, Info, JjEffect, NodeKind, OperationMonitor, Reply, Request, Session,
+    Worker, WorkerEvent,
     command::{Command, RestoreMode, SetRevsetMode, ViewMode},
     prompt::{Answer, PromptKind},
 };
@@ -550,9 +550,7 @@ fn custom_commands_and_workspace_destinations_are_relative_to_the_caller() -> Re
         drain(&mut s)?;
         assert!(matches!(
             s.info(),
-            Some(Info::Commands(finished)) if matches!(
-                finished[0].as_ref(), CommandOutput::Command { output, .. } if output == "from the caller\n"
-            )
+            Some(Info::Commands(finished)) if finished[0].output == "from the caller\n"
         ));
 
         dispatch(&mut s, Command::WorkspaceAddPathOnly)?;
@@ -716,15 +714,23 @@ fn bookmark_picker_keeps_the_original_target_after_navigation() -> Result<()> {
 }
 
 #[test]
-fn stale_workspace_is_updated_before_retrying_the_original_command() -> Result<()> {
+fn stale_workspace_updates_on_startup_refresh_and_prompt_submission() -> Result<()> {
     in_repo(|repo| {
         let other = repo.with_file_name("other");
         jj(
             repo,
             &["workspace", "add", "-r", "@", other.to_str().unwrap()],
         )?;
+        fs::write(repo.join("notes"), "initial\n")?;
+        jj(repo, &["util", "snapshot"])?;
         let mut worker = start(&other)?;
         ready(&mut worker)?;
+        assert_eq!(fs::read_to_string(other.join("notes"))?, "initial\n");
+
+        fs::write(repo.join("notes"), "updated\n")?;
+        jj(repo, &["util", "snapshot"])?;
+        assert!(run(&mut worker, Command::Refresh)?.info().is_none());
+        assert_eq!(fs::read_to_string(other.join("notes"))?, "updated\n");
         run(&mut worker, Command::DescribeInline)?;
         fs::write(repo.join("new-file"), "from parent\n")?;
         jj(repo, &["util", "snapshot"])?;
@@ -752,14 +758,10 @@ fn stale_workspace_is_updated_before_retrying_the_original_command() -> Result<(
             }
         };
         assert!(streamed_output);
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].0, 0);
         assert_eq!(commands[0].1[0], "describe");
-        assert_eq!(commands[1].0, 1);
-        assert_eq!(commands[1].1, ["workspace", "update-stale"]);
-        assert_eq!(commands[2].0, 2);
-        assert_eq!(commands[2].1, commands[0].1);
-        assert!(matches!(s.info(), Some(Info::Commands(finished)) if finished.len() == 3));
+        assert!(matches!(s.info(), Some(Info::Commands(finished)) if finished.len() == 1));
         assert_eq!(fs::read_to_string(other.join("new-file"))?, "from parent\n");
         assert_eq!(
             jj(

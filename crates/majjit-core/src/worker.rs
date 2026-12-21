@@ -24,7 +24,7 @@ pub enum WorkerEvent {
     /// Initialization or the entire previous request has finished. The session
     /// is available through [`Worker::session`] until the next submission.
     Ready,
-    /// Feedback before each command (including retries) and as its output streams. No response is needed.
+    /// Feedback before each command and as its output streams. No response is needed.
     Progress {
         finished: Vec<Arc<CommandOutput>>,
         running: Vec<String>,
@@ -199,9 +199,6 @@ impl WorkerThread {
                 return;
             }
         };
-        if let Err(err) = self.drain_queue(&mut session) {
-            Self::report_error(&mut session, err);
-        }
 
         while self.send_message(Message::Session(Ok(session))).is_ok() {
             let Ok((next, request)) = self.jobs.recv() else {

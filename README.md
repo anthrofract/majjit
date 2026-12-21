@@ -81,6 +81,7 @@ programs.nixvim = {
 - Fuzzy matching for various features like selecting changes or bookmarks.
 - Mouse support: left-click to select, double-click or right-click to toggle folding, and scroll wheel to scroll.
 - Live refreshing after jj operations, including ones run outside majjit. To also refresh on file changes, turn on jj's [watchman snapshot trigger](https://docs.jj-vcs.dev/latest/config/#watchman).
+- If another workspace makes your working copy stale, Majjit updates it automatically on startup, refresh, or the next command that snapshots it.
 
 ## Supported jj commands
 
