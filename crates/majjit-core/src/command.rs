@@ -209,6 +209,7 @@ pub enum MetaeditAction {
 pub enum NewMode {
     AfterTrunk,
     Before,
+    BeforeDefaultWorkspace,
     Default,
     InsertAfter,
 }

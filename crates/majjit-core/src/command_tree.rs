@@ -760,6 +760,13 @@ fn build_bindings() -> CommandTreeNode {
             },
         );
         m.cmd(
+            'B',
+            "Before default workspace (rebase children)",
+            Command::New {
+                mode: NewMode::BeforeDefaultWorkspace,
+            },
+        );
+        m.cmd(
             'm',
             "After trunk",
             Command::New {

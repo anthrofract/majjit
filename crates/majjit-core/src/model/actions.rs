@@ -925,6 +925,9 @@ impl Session {
                 };
                 JjCommand::jj_new(change_id, &["--insert-before"], self.global_args.clone())
             }
+            NewMode::BeforeDefaultWorkspace => {
+                JjCommand::jj_new("default@", &["--insert-before"], self.global_args.clone())
+            }
             NewMode::InsertAfter => {
                 let Some(change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
