@@ -923,11 +923,7 @@ impl Session {
                 let Some(change_id) = self.get_selected_change_id() else {
                     return self.invalid_selection();
                 };
-                JjCommand::jj_new(
-                    change_id,
-                    &["--no-edit", "--insert-before"],
-                    self.global_args.clone(),
-                )
+                JjCommand::jj_new(change_id, &["--insert-before"], self.global_args.clone())
             }
             NewMode::InsertAfter => {
                 let Some(change_id) = self.get_selected_change_id() else {
