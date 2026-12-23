@@ -341,7 +341,10 @@ impl Session {
         if self.operation_id.as_deref() == Some(operation_id.as_str()) {
             return Ok(());
         }
-        self.clear();
+        self.clear_pending();
+        if !matches!(self.info, Some(Info::Commands(_))) {
+            self.dismiss_info();
+        }
         let selected_change_id = self.get_selected_change_id().map(String::from);
         self.load_log(operation_id, selected_change_id.as_deref())
     }
@@ -450,9 +453,13 @@ impl Session {
     }
 
     pub fn clear(&mut self) {
+        self.clear_pending();
+        self.dismiss_info();
+    }
+
+    fn clear_pending(&mut self) {
         self.changes.cleared = true;
         self.pending_prompt = None;
-        self.set_info(None);
         self.saved = None;
         self.edit_workspace = None;
         self.queued_jj_commands.clear();
@@ -591,7 +598,7 @@ impl Session {
             }
         }
         let output = std::mem::take(&mut self.command_output);
-        self.clear();
+        self.clear_pending();
         self.set_info(Some(Info::Commands(output)));
         Ok(())
     }

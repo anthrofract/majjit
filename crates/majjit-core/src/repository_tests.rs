@@ -210,6 +210,27 @@ fn operation_monitor_ignores_initial_state_and_wakes_on_external_operation() -> 
 }
 
 #[test]
+fn refresh_keeps_command_output_until_dismissed() -> Result<()> {
+    in_repo(|repo| {
+        fs::write(repo.join("notes.txt"), "original\n")?;
+        let mut s = session(repo)?;
+        dispatch(&mut s, Command::Custom)?;
+        s.submit_prompt(Some(Answer::Text("status".into())))?;
+        drain(&mut s)?;
+
+        jj(repo, &["new"])?;
+        dispatch(&mut s, Command::Refresh)?;
+        assert!(matches!(
+            s.info(),
+            Some(Info::Commands(finished)) if finished[0].output.contains("notes.txt")
+        ));
+        s.clear();
+        assert!(s.info().is_none());
+        Ok(())
+    })
+}
+
+#[test]
 fn refresh_preserves_expanded_files_and_selection_for_unchanged_commits() -> Result<()> {
     in_repo(|repo| {
         let file = repo.join("notes.txt");
