@@ -1,15 +1,13 @@
 local api = vim.api
-local max_entries = 17
+local max_entries = 16
 local frames = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
-local above = { "", "─", "", "", "", "", "", "" }
-local below = { "", "", "", "", "", "─", "", "" }
+local border_sizes = { [""] = 0, none = 0, shadow = 1 }
 
 local function columns(groups, width)
   local lines, marks = {}, {}
-  local top, left = 1, 1
+  local top, left, widest = 1, 1, 0
   for _, group in ipairs(groups) do
     local positions = {}
-    local stride = #group.lines > max_entries and 21 or 42
     for first = 1, #group.lines, max_entries do
       local last = math.min(first + max_entries - 1, #group.lines)
       local heading = first == 1 and group.heading or ""
@@ -37,6 +35,11 @@ local function columns(groups, width)
         local row = top + 1 + i - first
         positions[i] = { row - 1, append(row, group.lines[i]) }
       end
+      widest = math.max(widest, left + size)
+      local stride = 42
+      if #group.lines > max_entries then
+        stride = first == 1 and 16 or 21
+      end
       left = left + math.max(stride, size + 1)
     end
     for _, mark in ipairs(group.marks) do
@@ -44,12 +47,12 @@ local function columns(groups, width)
       marks[#marks + 1] = { pos[1], pos[2] + mark[2], pos[2] + mark[3], mark[4] }
     end
   end
-  return { lines = lines, marks = marks }
+  return { lines = lines, marks = marks }, math.min(width, widest + 1)
 end
 
 return function(draw, ns)
   local win, anchor, groups
-  local width, room
+  local width, room, panel_width
   local timer, spinner
   local frame = 1
 
@@ -105,32 +108,35 @@ return function(draw, ns)
   end
 
   local function layout(text)
-    local w, h = api.nvim_win_get_width(anchor), api.nvim_win_get_height(anchor) - 1
+    local border = border_sizes[vim.o.winborder] or 2
+    local w = math.max(1, api.nvim_win_get_width(anchor) - border)
+    local h = math.max(1, api.nvim_win_get_height(anchor) - border)
     if not text and width == w and room == h then
       return
     end
-    if groups and (text or w ~= width) then
-      text = columns(groups, w)
+    if not groups then
+      panel_width = w
+    elseif text or w ~= width then
+      text, panel_width = columns(groups, w)
     end
     width, room = w, h
     if text then
       text.lines[#text.lines + 1] = ""
     end
     local count = text and #text.lines or api.nvim_buf_line_count(api.nvim_win_get_buf(win))
-    local height = math.max(1, math.min(count, room))
-    local row, border = room - height, above
+    local height = math.min(count, room)
+    local row = room - height
     local cursor = api.nvim_win_call(anchor, vim.fn.winline)
-    if cursor > row and cursor > height + 1 then
-      row, border = 0, below
+    if cursor > row and cursor > height + border then
+      row = 0
     end
     local config = {
       relative = "win",
       win = anchor,
       row = row,
-      col = 0,
-      width = width,
+      col = width - panel_width,
+      width = panel_width,
       height = height,
-      border = border,
       focusable = false,
     }
     if open() then

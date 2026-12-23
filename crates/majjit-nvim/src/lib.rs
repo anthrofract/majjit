@@ -35,37 +35,25 @@ fn menu(highlights: &mut Highlights, lua: &Lua, tree: &CommandTree) -> Result<Ta
         add(heading, entries)?;
     }
     if !tree.is_pending() {
-        let entries = |items: &[(&str, &str)]| {
-            items
-                .iter()
-                .map(|(key, label)| render::help_entry(key, label))
-                .collect()
-        };
-        add(
-            "Navigation",
-            entries(&[
-                ("Tab        ", "Toggle folding"),
-                ("Enter      ", "View diff"),
-                ("Ctrl-d/PgDn", "Move down page"),
-                ("Ctrl-u/PgUp", "Move up page"),
-                ("↓/j        ", "Move down"),
-                ("↑/k        ", "Move up"),
-                ("→/l        ", "Move in & unfold"),
-                ("←/h        ", "Move out & fold"),
-                ("Shift-←/H  ", "Move out"),
-                ("@          ", "Select @ change"),
-            ]),
-        )?;
-        add(
-            "General",
-            entries(&[
-                ("Bksp", "Refresh log tree"),
-                ("Esc", "Clear app state"),
-                ("I", "Toggle --ignore-immutable"),
-                ("?", "Show help"),
-                ("q", "Quit"),
-            ]),
-        )?;
+        let entries = [
+            ("Tab      ", "Toggle folding"),
+            ("Enter    ", "View diff"),
+            ("↓/j      ", "Move down"),
+            ("↑/k      ", "Move up"),
+            ("→/l      ", "Move in & unfold"),
+            ("←/h      ", "Move out & fold"),
+            ("Shift-←/H", "Move out"),
+            ("@        ", "Select @ change"),
+            ("Bksp     ", "Refresh log tree"),
+            ("Esc      ", "Clear app state"),
+            ("I        ", "Toggle --ignore-immutable"),
+            ("?        ", "Show help"),
+            ("q        ", "Quit"),
+        ]
+        .into_iter()
+        .map(|(key, label)| render::help_entry(key, label))
+        .collect();
+        add("General", entries)?;
     }
     let panel = lua.create_table()?;
     panel.set("groups", groups)?;
