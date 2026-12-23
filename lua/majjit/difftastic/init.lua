@@ -159,9 +159,9 @@ local function show_diff(state, file)
         return
     end
     diff.render(state, file)
-    local target = state.target
-    state.target = nil
-    if target and target.line and diff.goto_line(state, target.line, target.side) then return end
+    local jump = state.pending_jump
+    state.pending_jump = nil
+    if jump and jump.line and diff.goto_line(state, jump.line, jump.side) then return end
     if state.config.scroll_to_first_hunk then diff.first_hunk(state) end
 end
 
@@ -306,11 +306,11 @@ local function present(state, entry, preview)
     show_diff(state, file)
 end
 
-local function select_file(state, idx, target)
+local function select_file(state, idx, jump)
     cancel_live(state)
     state.rendered_live = nil
     state.current_file_idx = idx
-    state.target = target
+    state.pending_jump = jump
     state.displayed = nil
     present(state, state.files[idx])
 end
